@@ -24,11 +24,12 @@ class SheetDetector:
     def select(self, source: WorkbookSource) -> SheetData:
         if not source.sheets:
             raise ValueError(f"No sheets found in {source.path}")
+        profiles = ((self.profile(sheet), sheet) for sheet in source.sheets)
         return max(
-            source.sheets,
-            key=lambda sheet: (
-                self.profile(sheet).header_confidence,
-                self.profile(sheet).non_empty_cells,
-                self.profile(sheet).row_count,
+            profiles,
+            key=lambda pair: (
+                pair[0].header_confidence,
+                pair[0].non_empty_cells,
+                pair[0].row_count,
             ),
-        )
+        )[1]

@@ -7,7 +7,7 @@ from typing import Any
 import pandas as pd
 
 from vhlookup_core.mapper import ColumnMapper
-from vhlookup_core.models import KeyCandidate
+from vhlookup_core.models import KeyCandidate, KeySpec
 from vhlookup_core.normalization import normalize_header, normalize_key_parts
 
 
@@ -38,8 +38,8 @@ class KeyRecommender:
         limit: int = 5,
         score_row_limit: int = KEY_SCORE_ROW_LIMIT,
     ) -> list[KeyCandidate]:
-        reference_sample = reference.head(score_row_limit)
-        target_sample = target.head(score_row_limit)
+        reference_sample = spread_sample(reference, score_row_limit)
+        target_sample = spread_sample(target, score_row_limit)
         mapping = self.mapper.map_columns(list(target.columns), list(reference.columns), threshold=0.80)
         pairs = [
             (reference_column, target_column)
@@ -211,10 +211,13 @@ def build_key_series(
     missing = [column for column in columns if column not in frame.columns]
     if missing:
         raise KeyError(f"Missing key columns: {missing}")
-    return frame.loc[:, list(columns)].apply(
-        lambda row: normalize_key_parts(row.tolist(), normalization),
-        axis=1,
+    if len(columns) == 1:
+        return frame[columns[0]].map(lambda value: normalize_key_parts((value,), normalization))
+    values = (
+        normalize_key_parts(row, normalization)
+        for row in frame.loc[:, list(columns)].itertuples(index=False, name=None)
     )
+    return pd.Series(values, index=frame.index, dtype=object)
 
 
 def duplicate_ratio(series: pd.Series) -> float:
@@ -222,3 +225,40 @@ def duplicate_ratio(series: pd.Series) -> float:
         return 0.0
     duplicate_count = int(series.duplicated(keep=False).sum())
     return duplicate_count / len(series)
+
+
+def spread_sample(frame: pd.DataFrame, limit: int) -> pd.DataFrame:
+    """Take a repeatable sample across the file instead of only its first rows."""
+    if limit <= 0:
+        raise ValueError("표본 행 수는 1 이상이어야 합니다.")
+    if len(frame) <= limit:
+        return frame
+    if limit == 1:
+        return frame.iloc[:1]
+    positions = [int(index * (len(frame) - 1) / (limit - 1)) for index in range(limit)]
+    return frame.iloc[positions]
+
+
+def review_key_pair(reference: pd.DataFrame, target: pd.DataFrame, key_spec: KeySpec) -> dict[str, int | float]:
+    """Summarize the rows at risk before a lookup, using the actual key rules."""
+    if len(key_spec.reference_key_columns) != len(key_spec.target_columns()):
+        raise ValueError("양쪽 키 컬럼 수가 다릅니다.")
+    reference_keys = build_key_series(reference, key_spec.reference_key_columns, key_spec.normalization)
+    target_keys = build_key_series(target, key_spec.target_columns(), key_spec.normalization)
+    reference_non_blank = reference_keys[reference_keys != ""]
+    target_non_blank = target_keys[target_keys != ""]
+    reference_unique = set(reference_non_blank)
+    target_unique = set(target_non_blank)
+    matched = reference_unique & target_unique
+    return {
+        "reference_rows": len(reference),
+        "target_rows": len(target),
+        "blank_reference_rows": int((reference_keys == "").sum()),
+        "blank_target_rows": int((target_keys == "").sum()),
+        "duplicate_reference_rows": int(reference_non_blank.duplicated(keep=False).sum()),
+        "duplicate_target_rows": int(target_non_blank.duplicated(keep=False).sum()),
+        "matched_key_count": len(matched),
+        "unmatched_reference_keys": len(reference_unique - target_unique),
+        "unmatched_target_keys": len(target_unique - reference_unique),
+        "match_rate": round(len(matched) / max(len(target_unique), 1), 4),
+    }

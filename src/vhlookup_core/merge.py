@@ -23,6 +23,8 @@ class MergeEngine:
 
         ref_key_columns = key_spec.reference_key_columns
         target_key_columns = key_spec.target_columns()
+        if len(ref_key_columns) != len(target_key_columns):
+            raise ValueError("기준표와 대상표의 키 컬럼 수가 같아야 합니다.")
         reference_keys = build_key_series(reference, ref_key_columns, key_spec.normalization)
         target_keys = build_key_series(target, target_key_columns, key_spec.normalization)
         reference_loose_key_lookup = self._build_loose_key_lookup(reference, ref_key_columns, reference_keys)
@@ -63,6 +65,7 @@ class MergeEngine:
 
         unique_reference = reference_with_key[
             ~reference_with_key["__vh_key"].isin(duplicate_reference_keys)
+            & (reference_with_key["__vh_key"] != "")
         ].copy()
         attach_columns = ["__vh_key", *value_columns]
         lookup_frame = unique_reference.loc[:, attach_columns].copy()

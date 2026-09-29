@@ -119,6 +119,25 @@ def test_column_merge_attaches_columns_by_common_key(tmp_path):
     assert "키 컬럼" in {row["역할"] for row in result.mapping_records}
 
 
+def test_column_merge_does_not_attach_unrelated_rows_by_position(tmp_path):
+    import pytest
+
+    base = tmp_path / "base.csv"
+    extra = tmp_path / "extra.csv"
+    base.write_text("base_id,name\nA,Alice\nB,Bob\n", encoding="utf-8")
+    extra.write_text("other_id,amount\nX,10\nY,20\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="열 합치기를 중단"):
+        ConsolidationEngine().merge_files_by_columns(
+            [base, extra],
+            merge_plans_by_file={str(extra.resolve()): {
+                "base_key_columns": ("missing",),
+                "source_key_columns": ("other_id",),
+                "value_columns": ("amount",),
+            }},
+        )
+
+
 def test_consolidation_sorts_rows_by_selected_key_column(tmp_path):
     file_one = tmp_path / "one.xlsx"
     file_two = tmp_path / "two.xlsx"

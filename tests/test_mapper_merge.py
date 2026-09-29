@@ -1,6 +1,7 @@
 import pandas as pd
 
 from vhlookup_core.mapper import ColumnMapper
+from vhlookup_core.keys import review_key_pair
 from vhlookup_core.merge import MergeEngine
 from vhlookup_core.models import KeySpec
 
@@ -91,3 +92,30 @@ def test_merge_lookup_blocks_duplicate_reference_keys():
     assert pd.isna(result.result_frame.loc[0, "부서"])
     assert "reference_duplicate_key" in {issue.issue_type for issue in result.issues}
     assert "reference_duplicate_key_blocked" in {issue.issue_type for issue in result.issues}
+
+
+def test_merge_lookup_never_attaches_blank_reference_key():
+    reference = pd.DataFrame({"id": [None], "value": [99]})
+    target = pd.DataFrame({"id": [None]})
+
+    result = MergeEngine().merge_lookup(
+        reference=reference,
+        target=target,
+        key_spec=KeySpec(reference_key_columns=("id",)),
+        value_columns=["value"],
+    )
+
+    assert pd.isna(result.result_frame.loc[0, "value"])
+    assert "missing_required_key" in {issue.issue_type for issue in result.issues}
+
+
+def test_key_review_exposes_blank_duplicate_and_unmatched_base_rows():
+    reference = pd.DataFrame({"id": ["A", "A", "B", None]})
+    target = pd.DataFrame({"id": ["A", "C", None]})
+
+    review = review_key_pair(reference, target, KeySpec(reference_key_columns=("id",)))
+
+    assert review["duplicate_reference_rows"] == 2
+    assert review["blank_reference_rows"] == 1
+    assert review["unmatched_target_keys"] == 1
+    assert review["match_rate"] == 0.5

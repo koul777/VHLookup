@@ -50,7 +50,10 @@ def normalize_key_value(value: object, mode: str = "text") -> str:
 
 
 def normalize_key_parts(values: Iterable[object], mode: str = "text") -> str:
-    return "\x1f".join(normalize_key_value(value, mode) for value in values)
+    parts = [normalize_key_value(value, mode) for value in values]
+    if not all(parts):
+        return ""
+    return "\x1f".join(parts)
 
 
 def looks_like_numeric_id_mismatch(left: object, right: object) -> bool:

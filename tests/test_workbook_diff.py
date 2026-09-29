@@ -1,9 +1,10 @@
 from zipfile import ZipFile
 
 import pandas as pd
+import pytest
 from openpyxl import load_workbook
 
-from vhlookup_core.workbook_diff import WorkbookDiffEngine, WorkbookDiffReportWriter
+from vhlookup_core.workbook_diff import WorkbookDiffEngine, WorkbookDiffReportWriter, write_batch_diffs
 
 
 def test_workbook_diff_writes_comments_on_changed_after_cells(tmp_path):
@@ -148,3 +149,95 @@ def test_workbook_diff_auto_maps_renamed_columns_by_data_overlap_and_loose_keys(
     assert result.summary["changed_cell_count"] == 1
     assert result.diff_frame.loc[result.diff_frame["상태"] == "값 다름", "컬럼명"].tolist() == ["지급액"]
     assert result.row_frame.loc[result.row_frame["비교 기준"] == "3", "상태"].item() == "후 파일에 행 없음"
+
+
+def test_workbook_diff_rejects_duplicate_manual_keys_instead_of_skipping_rows(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    before.write_text("id,value\nA,100\nA,200\n", encoding="utf-8")
+    after.write_text("id,value\nA,100\nA,999\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="중복값"):
+        WorkbookDiffEngine().compare_files(before, after, key_columns=("id",))
+
+
+def test_workbook_diff_rejects_blank_manual_composite_keys(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    before.write_text("id,month,value\n,,100\nA,Jan,200\n", encoding="utf-8")
+    after.write_text("id,month,value\n,,101\nA,Jan,200\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="빈 값"):
+        WorkbookDiffEngine().compare_files(before, after, key_columns=("id", "month"))
+
+
+def test_workbook_diff_rejects_partially_blank_composite_key(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    before.write_text("id,month,value\nA,,100\n", encoding="utf-8")
+    after.write_text("id,month,value\nA,,101\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="빈 값"):
+        WorkbookDiffEngine().compare_files(before, after, key_columns=("id", "month"))
+
+
+def test_manual_column_mapping_can_leave_a_column_unmatched(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    before.write_text("id,value,note\nA,100,old\n", encoding="utf-8")
+    after.write_text("id,value,note\nA,110,new\n", encoding="utf-8")
+
+    result = WorkbookDiffEngine().compare_files(
+        before, after,
+        column_mapping_override={"id": "id", "value": "value"},
+        replace_column_mapping=True,
+        key_columns=("id",),
+    )
+
+    assert result.summary["changed_cell_count"] == 1
+    assert result.diff_frame[result.diff_frame["상태"] == "값 다름"]["컬럼명"].tolist() == ["value"]
+    assert "후 파일에 컬럼 없음" in set(result.column_frame["상태"])
+
+
+def test_manual_column_mapping_rejects_reusing_after_column(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    before.write_text("id,value\nA,100\n", encoding="utf-8")
+    after.write_text("id,value\nA,110\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="두 번"):
+        WorkbookDiffEngine().compare_files(
+            before, after,
+            column_mapping_override={"id": "id", "value": "id"},
+            replace_column_mapping=True,
+        )
+
+
+def test_batch_diff_writes_each_pair_without_overwriting_previous_results(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    output_dir = tmp_path / "results"
+    before.write_text("id,value\nA,100\nB,200\n", encoding="utf-8")
+    after.write_text("id,value\nA,110\nB,200\n", encoding="utf-8")
+
+    first = write_batch_diffs([(before, after), (before, after)], output_dir, key_columns=("id",))
+    second = write_batch_diffs([(before, after)], output_dir, key_columns=("id",))
+
+    assert len({*first, *second}) == 3
+    assert all(path.exists() for path in [*first, *second])
+    assert pd.read_excel(first[0], sheet_name="확인사항").loc[0, "컬럼명"] == "value"
+
+
+def test_batch_diff_stops_before_writing_when_cancelled(tmp_path):
+    before = tmp_path / "before.csv"
+    after = tmp_path / "after.csv"
+    output_dir = tmp_path / "results"
+    before.write_text("id,value\nA,100\n", encoding="utf-8")
+    after.write_text("id,value\nA,110\n", encoding="utf-8")
+
+    def cancel(_percent, _message):
+        raise RuntimeError("cancelled")
+
+    with pytest.raises(RuntimeError, match="cancelled"):
+        write_batch_diffs([(before, after)], output_dir, progress_callback=cancel)
+    assert not list(output_dir.glob("*.xlsx"))

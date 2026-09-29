@@ -46,7 +46,7 @@ class ColumnMapper:
         confidence_by_target: dict[str, float] = {}
         warnings: list[str] = []
 
-        available_sources = set(source_headers)
+        available_sources = list(dict.fromkeys(source_headers))
         for target in target_headers:
             saved_source = saved_mappings.get(target)
             if saved_source in available_sources:
@@ -54,14 +54,15 @@ class ColumnMapper:
                 available_sources.remove(saved_source)
                 continue
 
-            best_source = None
-            best_score = 0.0
-            for source in available_sources:
-                score = self._score(source, target)
-                if score > best_score:
-                    best_score = score
-                    best_source = source
+            scored_sources = sorted(
+                ((self._score(source, target), source) for source in available_sources),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+            best_score, best_source = scored_sources[0] if scored_sources else (0.0, None)
             if best_source is not None and best_score >= threshold:
+                if len(scored_sources) > 1 and scored_sources[1][0] >= threshold and best_score - scored_sources[1][0] < 0.05:
+                    warnings.append(f"{target}: 비슷한 컬럼 후보가 2개 이상입니다. 매칭을 확인하세요.")
                 self._assign(
                     source_to_target,
                     target_to_source,

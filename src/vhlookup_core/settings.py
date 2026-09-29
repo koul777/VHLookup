@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any
 
 
 class SettingsStore:
@@ -13,7 +14,7 @@ class SettingsStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init()
 
-    def save_mapping_template(self, name: str, mapping: dict[str, str]) -> None:
+    def save_mapping_template(self, name: str, mapping: dict[str, Any]) -> None:
         with sqlite3.connect(self.db_path) as conn:
             conn.execute(
                 """
@@ -24,7 +25,7 @@ class SettingsStore:
                 (name, json.dumps(mapping, ensure_ascii=False, sort_keys=True)),
             )
 
-    def load_mapping_template(self, name: str) -> dict[str, str] | None:
+    def load_mapping_template(self, name: str) -> dict[str, Any] | None:
         with sqlite3.connect(self.db_path) as conn:
             row = conn.execute(
                 "SELECT mapping_json FROM mapping_templates WHERE name = ?",
@@ -33,6 +34,14 @@ class SettingsStore:
         if row is None:
             return None
         return json.loads(row[0])
+
+    def list_mapping_templates(self, prefix: str = "") -> list[str]:
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT name FROM mapping_templates WHERE name LIKE ? ORDER BY name",
+                (prefix + "%",),
+            ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def record_job(self, job_type: str, output_path: str, success: bool, issue_count: int) -> None:
         with sqlite3.connect(self.db_path) as conn:

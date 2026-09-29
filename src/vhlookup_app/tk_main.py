@@ -8,7 +8,7 @@ import traceback
 from numbers import Integral, Real
 from datetime import datetime
 from pathlib import Path
-from tkinter import BooleanVar, Canvas, END, Listbox, StringVar, Text, Tk, Toplevel, filedialog, messagebox
+from tkinter import BooleanVar, Canvas, END, Listbox, StringVar, Text, Tk, Toplevel, filedialog, messagebox, simpledialog
 from tkinter import ttk
 
 import pandas as pd
@@ -22,6 +22,7 @@ from vhlookup_core import (
     ConsolidationEngine,
     ExcelLoader,
     HeaderDetector,
+    KeySpec,
     OrganizationOrderSorter,
     PrivacyMaskingEngine,
     ReportWriter,
@@ -34,13 +35,20 @@ from vhlookup_core import (
 )
 from vhlookup_core.horizontal import HorizontalTableEngine
 from vhlookup_core.merge import MergeEngine
+from vhlookup_core.keys import review_key_pair
 from vhlookup_core.models import JobResult
 from vhlookup_core.reconciliation import ReconciliationEngine
+from vhlookup_core.settings import SettingsStore
+from vhlookup_core.workbook_diff import write_batch_diffs
 
 
 APP_TITLE = APP_DISPLAY_NAME
 PREVIEW_LOAD_ROW_LIMIT = 250
 WIDTH_SCAN_ROW_LIMIT = 200
+
+
+class JobCancelled(Exception):
+    """Raised at a progress checkpoint when the user stops a running job."""
 
 
 def app_base_dir() -> Path:
@@ -255,6 +263,8 @@ class LocalApp:
         self.root.minsize(900, 680)
         self.root.configure(bg="#F4F7FA")
         self.base_dir = app_base_dir()
+        settings_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".vhlookup"))) / "VHLookup"
+        self.settings_store = SettingsStore(settings_dir / "settings.sqlite3")
         self.output_dir = self.base_dir / "outputs"
         self.output_dir.mkdir(exist_ok=True)
         self.last_output_dir = self.output_dir
@@ -923,14 +933,17 @@ class LocalApp:
                     "base_key_columns": plan.key_spec.target_columns(),
                     "source_key_columns": plan.key_spec.reference_key_columns,
                     "value_columns": plan.value_columns,
+                    "recommendation_confidence": plan.confidence,
+                    "recommendation_note": "; ".join(plan.warnings),
                 }
-            except Exception:
+            except Exception as exc:
                 source_columns = tuple(str(column) for column in table.columns)
-                base_columns = tuple(str(column) for column in base_frame.columns)
                 settings[str(file.resolve())] = {
-                    "base_key_columns": base_columns[:1],
-                    "source_key_columns": source_columns[:1],
+                    "base_key_columns": (),
+                    "source_key_columns": (),
                     "value_columns": source_columns[1:] or source_columns[:1],
+                    "recommendation_confidence": 0.0,
+                    "recommendation_note": f"자동 키 추천 실패: {exc}",
                 }
             progress_callback(
                 65 + int(plan_index / plan_total * 30),
@@ -984,18 +997,25 @@ class LocalApp:
         for file, table in tables[1:]:
             source_columns = [str(column) for column in table.columns]
             setting = auto_settings.get(str(file.resolve()), {})
-            base_key = next(iter(setting.get("base_key_columns", base_columns[:1])), base_columns[0] if base_columns else "")
-            source_key = next(iter(setting.get("source_key_columns", source_columns[:1])), source_columns[0] if source_columns else "")
+            base_key = ", ".join(setting.get("base_key_columns", ()))
+            source_key = ", ".join(setting.get("source_key_columns", ()))
             value_columns = set(setting.get("value_columns", source_columns[1:]))
 
             tab = ttk.Frame(notebook, padding=10)
             notebook.add(tab, text=file.name[:24])
+            review_var = StringVar(value="키 점검 중")
+            ttk.Label(tab, textvariable=review_var, foreground="#374151", wraplength=860, justify="left").grid(
+                row=3, column=0, columnspan=2, sticky="w", pady=(6, 0)
+            )
             ttk.Label(tab, text="기준 파일 키 컬럼").grid(row=0, column=0, sticky="w", pady=4)
             base_var = StringVar(value=base_key)
-            ttk.Combobox(tab, textvariable=base_var, values=base_columns, state="readonly").grid(row=0, column=1, sticky="ew", pady=4)
+            ttk.Combobox(tab, textvariable=base_var, values=["", *base_columns], state="normal").grid(row=0, column=1, sticky="ew", pady=4)
             ttk.Label(tab, text="이 파일 키 컬럼").grid(row=1, column=0, sticky="w", pady=4)
             source_var = StringVar(value=source_key)
-            ttk.Combobox(tab, textvariable=source_var, values=source_columns, state="readonly").grid(row=1, column=1, sticky="ew", pady=4)
+            ttk.Combobox(tab, textvariable=source_var, values=["", *source_columns], state="normal").grid(row=1, column=1, sticky="ew", pady=4)
+            ttk.Label(tab, text="복합 키는 쉼표로 구분해 같은 순서로 입력하세요.").grid(
+                row=4, column=0, columnspan=2, sticky="w", pady=(4, 0)
+            )
             ttk.Label(tab, text="오른쪽에 붙일 컬럼").grid(row=2, column=0, sticky="nw", pady=(10, 4))
             value_list = Listbox(tab, selectmode="multiple", height=10)
             value_list.grid(row=2, column=1, sticky="nsew", pady=(10, 4))
@@ -1010,6 +1030,10 @@ class LocalApp:
                 "source": source_var,
                 "values": value_list,
                 "columns": source_columns,
+                "review": review_var,
+                "confidence": setting.get("recommendation_confidence", 0.0),
+                "note": setting.get("recommendation_note", ""),
+                "auto_keys": (tuple(setting.get("base_key_columns", ())), tuple(setting.get("source_key_columns", ()))),
             }
 
         def current_settings() -> dict[str, dict[str, object]]:
@@ -1021,17 +1045,44 @@ class LocalApp:
                 source_columns = control["columns"]
                 selected_values = tuple(source_columns[index] for index in value_list.curselection())
                 settings[key] = {
-                    "base_key_columns": (control["base"].get(),),
-                    "source_key_columns": (control["source"].get(),),
+                    "base_key_columns": tuple(split_columns(control["base"].get())),
+                    "source_key_columns": tuple(split_columns(control["source"].get())),
                     "value_columns": selected_values,
                 }
             return settings
 
         def refresh_preview() -> None:
             try:
+                selected_settings = current_settings()
+                base_frame = tables[0][1]
+                for file, source_frame in tables[1:]:
+                    key = str(file.resolve())
+                    setting = selected_settings[key]
+                    control = controls[key]
+                    if not setting["base_key_columns"] or not setting["source_key_columns"]:
+                        control["review"].set(control["note"] or "키 컬럼을 직접 선택하세요.")
+                        continue
+                    key_spec = KeySpec(
+                        reference_key_columns=setting["source_key_columns"],
+                        target_key_columns=setting["base_key_columns"],
+                        normalization=AutoLookupPlanner().infer_key_normalization(
+                            source_frame, base_frame, setting["source_key_columns"], setting["base_key_columns"]
+                        ),
+                    )
+                    review = review_key_pair(source_frame, base_frame, key_spec)
+                    recommendation = (
+                        f"추천 신뢰도 {float(control['confidence']):.0%}"
+                        if (setting["base_key_columns"], setting["source_key_columns"]) == control["auto_keys"]
+                        else "사용자 선택 키"
+                    )
+                    control["review"].set(
+                        f"앞 {PREVIEW_LOAD_ROW_LIMIT}행 기준 · {recommendation} · "
+                        f"키 일치 {review['match_rate']:.0%} · 기준 파일 미일치 {review['unmatched_target_keys']}건 · "
+                        f"붙일 파일 키 중복 {review['duplicate_reference_rows']}행 · 빈 키 {review['blank_reference_rows']}행"
+                    )
                 preview = ConsolidationEngine().merge_files_by_columns(
                     files,
-                    merge_plans_by_file=current_settings(),
+                    merge_plans_by_file=selected_settings,
                     max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
                 ).result_frame
                 self._write_preview_tree(preview_tree, preview, limit=10)
@@ -1047,9 +1098,33 @@ class LocalApp:
             nonlocal result
             settings = current_settings()
             for setting in settings.values():
-                if not setting["base_key_columns"][0] or not setting["source_key_columns"][0] or not setting["value_columns"]:
-                    messagebox.showwarning(APP_TITLE, "키 컬럼과 붙일 컬럼을 모두 선택해주세요.")
+                if (not setting["base_key_columns"] or not setting["source_key_columns"]
+                        or not setting["value_columns"] or len(setting["base_key_columns"]) != len(setting["source_key_columns"])):
+                    messagebox.showwarning(APP_TITLE, "양쪽 키 컬럼을 같은 개수로 선택하고 붙일 컬럼도 지정해주세요.")
                     return
+            low_match = []
+            for file, source_frame in tables[1:]:
+                setting = settings[str(file.resolve())]
+                review = review_key_pair(
+                    source_frame, tables[0][1],
+                    KeySpec(
+                        reference_key_columns=setting["source_key_columns"],
+                        target_key_columns=setting["base_key_columns"],
+                        normalization=AutoLookupPlanner().infer_key_normalization(
+                            source_frame, tables[0][1], setting["source_key_columns"], setting["base_key_columns"]
+                        ),
+                    ),
+                )
+                if review["match_rate"] < 0.5 or review["duplicate_reference_rows"]:
+                    low_match.append(file.name)
+            if low_match and not messagebox.askyesno(
+                APP_TITLE,
+                "미리보기에서 키 일치율이 낮거나 붙일 파일의 키가 중복됩니다.\n"
+                + ", ".join(low_match)
+                + "\n이 설정으로 계속하시겠습니까?",
+                parent=dialog,
+            ):
+                return
             result = settings
             dialog.destroy()
 
@@ -1101,13 +1176,18 @@ class LocalApp:
         initial_basis = str(initial_result.summary.get("compare_basis", ""))
         initial_key = initial_basis.replace("키 컬럼:", "").strip() if initial_basis.startswith("키 컬럼:") else ""
         key_var = StringVar(value=initial_key)
-        ttk.Combobox(basis_row, textvariable=key_var, values=["", *before_columns], state="readonly").pack(
+        ttk.Combobox(basis_row, textvariable=key_var, values=["", *before_columns], state="normal").pack(
             side="left", fill="x", expand=True
         )
-        ttk.Label(basis_row, text="비워두면 행 순서 기준").pack(side="left", padx=(8, 0))
+        ttk.Label(basis_row, text="복합 키는 쉼표로 구분").pack(side="left", padx=(8, 0))
 
         preview_tree = ttk.Treeview(frame, height=8)
         preview_tree.pack(fill="both", expand=True)
+
+        review_var = StringVar(value="비교 기준 점검 중")
+        ttk.Label(frame, textvariable=review_var, foreground="#374151", wraplength=900, justify="left").pack(
+            anchor="w", pady=(5, 0)
+        )
 
         mapping_box = ttk.LabelFrame(frame, text="컬럼 매칭", padding=6)
         mapping_box.pack(fill="both", expand=True, pady=(10, 0))
@@ -1125,7 +1205,7 @@ class LocalApp:
             return {before_column: variable.get() for before_column, variable in variables.items() if variable.get()}
 
         def current_key_columns() -> tuple[str, ...]:
-            return (key_var.get(),) if key_var.get() else ()
+            return tuple(split_columns(key_var.get()))
 
         def refresh_preview() -> None:
             try:
@@ -1133,14 +1213,25 @@ class LocalApp:
                     before_path,
                     after_path,
                     column_mapping_override=current_mapping(),
+                    replace_column_mapping=True,
                     key_columns=current_key_columns(),
                     max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
                 )
+                summary = preview_result.summary
+                if summary.get("comparison_warning"):
+                    review_var.set("주의: " + str(summary["comparison_warning"]))
+                else:
+                    review_var.set(
+                        f"앞 {PREVIEW_LOAD_ROW_LIMIT}행 기준 · {summary['compare_basis']} · "
+                        f"키 일치 {summary.get('key_match_rate', 0):.0%} · "
+                        f"추가 {summary['added_row_count']}행 · 누락 {summary['missing_row_count']}행"
+                    )
                 preview = preview_result.diff_frame
                 if preview.empty:
                     preview = pd.DataFrame([{"미리보기": "값 차이가 없습니다.", "비교 기준": preview_result.summary.get("compare_basis", "")}])
                 self._write_preview_tree(preview_tree, preview, limit=10)
             except Exception as exc:
+                review_var.set(f"비교 기준 확인 필요: {exc}")
                 self._write_preview_tree(preview_tree, pd.DataFrame([{"미리보기 오류": str(exc)}]), limit=10)
 
         def cancel() -> None:
@@ -1391,6 +1482,65 @@ class LocalApp:
                     manual_row_mappings = selected
             refresh_preview()
 
+        merge_template_name = StringVar()
+
+        def refresh_merge_templates() -> None:
+            merge_template_combo.configure(values=[
+                name.removeprefix("column:") for name in self.settings_store.list_mapping_templates("column:")
+            ])
+
+        def save_merge_template() -> None:
+            if not files or effective_merge_mode() != "columns" or not manual_column_plans:
+                messagebox.showinfo(APP_TITLE, "열 합치기의 '컬럼 매칭 수정'에서 설정을 먼저 확인해주세요.", parent=dialog)
+                return
+            name = simpledialog.askstring("열 합치기 설정 저장", "설정 이름", parent=dialog)
+            if not name or not name.strip():
+                return
+            base_columns = list(load_table(files[0], max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+            plans = []
+            for file in files[1:]:
+                source_columns = list(load_table(file, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+                plan = manual_column_plans.get(str(file.resolve()))
+                if not plan:
+                    messagebox.showwarning(APP_TITLE, f"{file.name}의 설정을 찾지 못했습니다.", parent=dialog)
+                    return
+                plans.append({"source_columns": source_columns, "plan": plan})
+            self.settings_store.save_mapping_template(
+                "column:" + name.strip(), {"base_columns": base_columns, "plans": plans}
+            )
+            refresh_merge_templates()
+            merge_template_name.set(name.strip())
+
+        def load_merge_template() -> None:
+            nonlocal manual_column_plans
+            name = merge_template_name.get().strip()
+            saved = self.settings_store.load_mapping_template("column:" + name) if name else None
+            if not saved or len(files) < 2:
+                messagebox.showwarning(APP_TITLE, "파일을 2개 이상 올리고 저장된 설정을 선택해주세요.", parent=dialog)
+                return
+            plans = saved.get("plans", [])
+            if len(plans) != len(files) - 1 or list(load_table(files[0], max_rows=PREVIEW_LOAD_ROW_LIMIT).columns) != saved.get("base_columns"):
+                messagebox.showwarning(APP_TITLE, "파일 수 또는 기준 파일의 컬럼 구성이 저장된 설정과 다릅니다.", parent=dialog)
+                return
+            restored = {}
+            for file, entry in zip(files[1:], plans):
+                if list(load_table(file, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns) != entry.get("source_columns"):
+                    messagebox.showwarning(APP_TITLE, f"{file.name}의 컬럼 구성이 저장된 설정과 다릅니다.", parent=dialog)
+                    return
+                restored[str(file.resolve())] = entry["plan"]
+            manual_column_plans = restored
+            merge_mode.set("columns")
+            refresh_preview()
+
+        merge_template_row = ttk.Frame(frame)
+        merge_template_row.pack(fill="x", pady=(7, 0))
+        ttk.Label(merge_template_row, text="저장된 열 합치기 설정").pack(side="left")
+        merge_template_combo = ttk.Combobox(merge_template_row, textvariable=merge_template_name, state="readonly", width=22)
+        merge_template_combo.pack(side="left", padx=(8, 4))
+        ttk.Button(merge_template_row, text="불러오기", command=load_merge_template).pack(side="left")
+        ttk.Button(merge_template_row, text="현재 설정 저장", command=save_merge_template).pack(side="left", padx=(8, 0))
+        refresh_merge_templates()
+
         run_row = ttk.Frame(frame)
         run_row.pack(fill="x", pady=(14, 0))
 
@@ -1448,13 +1598,14 @@ class LocalApp:
     def quick_diff_workbooks(self) -> None:
         dialog = Toplevel(self.root)
         dialog.title("전/후 파일 검증")
-        dialog.geometry("980x680")
+        dialog.geometry("980x760")
         dialog.transient(self.root)
         dialog.grab_set()
 
         before_file = StringVar()
         after_file = StringVar()
         manual_settings: dict[str, object] | None = None
+        batch_pairs: list[tuple[Path, Path]] = []
 
         frame = ttk.Frame(dialog, padding=14)
         frame.pack(fill="both", expand=True)
@@ -1485,6 +1636,34 @@ class LocalApp:
         file_row("수정 전", before_file, "수정 전 엑셀/CSV 파일을 선택하세요")
         file_row("수정 후", after_file, "수정 후 엑셀/CSV 파일을 선택하세요")
 
+        pair_row = ttk.Frame(frame)
+        pair_row.pack(fill="x", pady=(4, 0))
+        pair_list = Listbox(pair_row, height=3)
+        pair_list.pack(side="left", fill="x", expand=True)
+
+        def add_pair() -> None:
+            if not before_file.get() or not after_file.get():
+                messagebox.showwarning(APP_TITLE, "수정 전·후 파일을 모두 선택해주세요.", parent=dialog)
+                return
+            pair = (Path(before_file.get()), Path(after_file.get()))
+            if pair not in batch_pairs:
+                batch_pairs.append(pair)
+                pair_list.insert(END, f"{len(batch_pairs)}. {pair[0].name} → {pair[1].name}")
+
+        def remove_pair() -> None:
+            selected = pair_list.curselection()
+            if not selected:
+                return
+            batch_pairs.pop(selected[0])
+            pair_list.delete(0, END)
+            for index, pair in enumerate(batch_pairs, start=1):
+                pair_list.insert(END, f"{index}. {pair[0].name} → {pair[1].name}")
+
+        pair_buttons = ttk.Frame(pair_row)
+        pair_buttons.pack(side="left", padx=(8, 0))
+        ttk.Button(pair_buttons, text="현재 쌍 추가", command=add_pair).pack(fill="x")
+        ttk.Button(pair_buttons, text="선택 쌍 제거", command=remove_pair).pack(fill="x", pady=(5, 0))
+
         ttk.Label(
             frame,
             text=(
@@ -1511,6 +1690,12 @@ class LocalApp:
             state="disabled",
         )
 
+        review_status = StringVar(value="파일을 선택하면 비교 기준을 점검합니다.")
+        ttk.Label(frame, textvariable=review_status, foreground="#374151", wraplength=900, justify="left").pack(
+            anchor="w", pady=(5, 0)
+        )
+        preview_summary: dict[str, object] = {}
+
         def current_preview_settings() -> dict[str, object]:
             return manual_settings or {"mapping": {}, "key_columns": ()}
 
@@ -1522,9 +1707,20 @@ class LocalApp:
                 Path(before_file.get()),
                 Path(after_file.get()),
                 column_mapping_override=settings["mapping"],
+                replace_column_mapping=manual_settings is not None,
                 key_columns=settings["key_columns"],
                 max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
             )
+            preview_summary.clear()
+            preview_summary.update(result.summary)
+            if result.summary.get("comparison_warning"):
+                review_status.set("주의: " + str(result.summary["comparison_warning"]))
+            else:
+                review_status.set(
+                    f"앞 {PREVIEW_LOAD_ROW_LIMIT}행 기준 · {result.summary['compare_basis']} · "
+                    f"키 일치 {result.summary.get('key_match_rate', 0):.0%} · "
+                    f"추가 {result.summary['added_row_count']}행 · 누락 {result.summary['missing_row_count']}행"
+                )
             if result.diff_frame.empty:
                 return pd.DataFrame(
                     [
@@ -1544,6 +1740,8 @@ class LocalApp:
             try:
                 self._write_preview_text(preview_text, build_preview_frame(), limit=10)
             except Exception as exc:
+                preview_summary.clear()
+                review_status.set(f"비교 기준 확인 필요: {exc}")
                 self._write_preview_text(preview_text, pd.DataFrame([{"미리보기 오류": str(exc)}]), limit=10)
 
         def edit_mapping() -> None:
@@ -1555,6 +1753,56 @@ class LocalApp:
             if selected is not None:
                 manual_settings = selected
             refresh_preview()
+
+        template_name = StringVar()
+
+        def refresh_templates() -> None:
+            names = [name.removeprefix("diff:") for name in self.settings_store.list_mapping_templates("diff:")]
+            template_combo.configure(values=names)
+
+        def save_template() -> None:
+            if manual_settings is None:
+                messagebox.showinfo(APP_TITLE, "먼저 '컬럼 매칭 수정'에서 기준열과 컬럼을 확인해주세요.", parent=dialog)
+                return
+            name = simpledialog.askstring("검증 설정 저장", "설정 이름", parent=dialog)
+            if not name or not name.strip():
+                return
+            name = name.strip()
+            self.settings_store.save_mapping_template(
+                "diff:" + name,
+                {"mapping": manual_settings["mapping"], "key_columns": list(manual_settings["key_columns"])},
+            )
+            refresh_templates()
+            template_name.set(name)
+
+        def load_template() -> None:
+            nonlocal manual_settings
+            name = template_name.get().strip()
+            saved = self.settings_store.load_mapping_template("diff:" + name) if name else None
+            if not saved:
+                messagebox.showwarning(APP_TITLE, "불러올 설정을 선택해주세요.", parent=dialog)
+                return
+            if not before_file.get() or not after_file.get():
+                messagebox.showwarning(APP_TITLE, "수정 전·후 파일을 먼저 선택해주세요.", parent=dialog)
+                return
+            before_columns = set(load_table(Path(before_file.get()), max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+            after_columns = set(load_table(Path(after_file.get()), max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+            mapping = saved.get("mapping", {})
+            key_columns = tuple(saved.get("key_columns", ()))
+            if not isinstance(mapping, dict) or any(key not in before_columns or value not in after_columns for key, value in mapping.items()) or any(key not in before_columns for key in key_columns):
+                messagebox.showwarning(APP_TITLE, "저장된 설정의 컬럼이 현재 파일과 다릅니다. 컬럼 매칭을 다시 확인해주세요.", parent=dialog)
+                return
+            manual_settings = {"mapping": mapping, "key_columns": key_columns}
+            refresh_preview()
+
+        template_row = ttk.Frame(frame)
+        template_row.pack(fill="x", pady=(8, 0))
+        ttk.Label(template_row, text="저장된 검증 설정").pack(side="left")
+        template_combo = ttk.Combobox(template_row, textvariable=template_name, state="readonly", width=26)
+        template_combo.pack(side="left", padx=(8, 4))
+        ttk.Button(template_row, text="불러오기", command=load_template).pack(side="left")
+        ttk.Button(template_row, text="현재 설정 저장", command=save_template).pack(side="left", padx=(8, 0))
+        refresh_templates()
 
         button_row = ttk.Frame(frame)
         button_row.pack(fill="x", pady=(18, 0))
@@ -1569,6 +1817,12 @@ class LocalApp:
             before_path = Path(before_file.get())
             after_path = Path(after_file.get())
             preview_settings = current_preview_settings()
+            if preview_summary.get("comparison_warning") and not messagebox.askyesno(
+                APP_TITLE,
+                str(preview_summary["comparison_warning"]) + "\n이 기준으로 계속하시겠습니까?",
+                parent=dialog,
+            ):
+                return
             output = self._ask_save_path_or_none("전/후 검증 결과를 저장할 위치를 선택하세요", "전후파일_검증결과")
             if not output:
                 return
@@ -1579,6 +1833,7 @@ class LocalApp:
                     before_path,
                     after_path,
                     column_mapping_override=preview_settings["mapping"],
+                    replace_column_mapping=manual_settings is not None,
                     key_columns=preview_settings["key_columns"],
                     progress_callback=progress,
                 )
@@ -1589,9 +1844,54 @@ class LocalApp:
 
             self._run_with_progress("전/후 파일 검증", job, open_path=output.parent)
 
+        def execute_batch() -> None:
+            if not batch_pairs:
+                messagebox.showwarning(APP_TITLE, "'현재 쌍 추가'로 검증할 파일 쌍을 목록에 넣어주세요.", parent=dialog)
+                return
+            settings = current_preview_settings()
+            for before_path, after_path in batch_pairs:
+                try:
+                    before_columns = set(load_table(before_path, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+                    after_columns = set(load_table(after_path, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+                    if any(key not in before_columns for key in settings["key_columns"]):
+                        raise ValueError("저장된 비교 기준열이 없습니다.")
+                    if any(key not in before_columns or value not in after_columns for key, value in settings["mapping"].items()):
+                        raise ValueError("저장된 컬럼 매칭이 현재 파일과 다릅니다.")
+                    sample = WorkbookDiffEngine().compare_files(
+                        before_path, after_path,
+                        column_mapping_override=settings["mapping"],
+                        replace_column_mapping=manual_settings is not None,
+                        key_columns=settings["key_columns"],
+                        max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
+                    )
+                    if sample.summary.get("comparison_warning"):
+                        raise ValueError("고유한 비교 기준열이 없어 행 순서 비교가 필요합니다. 기준열을 직접 지정하세요.")
+                except Exception as exc:
+                    messagebox.showwarning(APP_TITLE, f"{before_path.name} / {after_path.name}: {exc}", parent=dialog)
+                    return
+            selected_dir = filedialog.askdirectory(parent=dialog, title="일괄 검증 결과를 저장할 폴더를 선택하세요", initialdir=self.base_dir)
+            if not selected_dir:
+                return
+            output_dir = Path(selected_dir)
+            pairs = list(batch_pairs)
+            dialog.destroy()
+
+            def job(progress):
+                return write_batch_diffs(
+                    pairs,
+                    output_dir,
+                    column_mapping_override=settings["mapping"],
+                    replace_column_mapping=manual_settings is not None,
+                    key_columns=settings["key_columns"],
+                    progress_callback=progress,
+                )
+
+            self._run_with_progress("전/후 파일 일괄 검증", job, open_path=output_dir)
+
         ttk.Button(button_row, text="미리보기 새로고침", command=refresh_preview).pack(side="left")
         ttk.Button(button_row, text="컬럼 매칭 수정", command=edit_mapping).pack(side="left", padx=(8, 0))
         ttk.Button(button_row, text="취소", command=cancel).pack(side="right")
+        ttk.Button(button_row, text="목록 일괄 실행", command=execute_batch).pack(side="right", padx=(0, 8))
         ttk.Button(button_row, text="실행", command=execute).pack(side="right", padx=(0, 8))
         dialog.protocol("WM_DELETE_WINDOW", cancel)
         refresh_preview()
@@ -2457,17 +2757,32 @@ class LocalApp:
 
         events = queue.Queue()
         finished = {"value": False}
+        cancel_requested = threading.Event()
+        save_started = threading.Event()
 
-        def block_close() -> None:
-            stage_var.set("작업이 진행 중입니다. 완료될 때까지 기다려주세요.")
+        def request_cancel() -> None:
+            if save_started.is_set():
+                stage_var.set("결과를 저장하는 중입니다. 저장이 끝나면 완료됩니다.")
+                return
+            cancel_requested.set()
+            stage_var.set("취소 요청을 처리하는 중입니다.")
+            cancel_button.configure(state="disabled")
 
         def report_progress(percent: int, message: str) -> None:
+            if cancel_requested.is_set():
+                raise JobCancelled("사용자가 작업을 취소했습니다.")
+            if "저장" in message or "서식 적용" in message or percent >= 100:
+                save_started.set()
+            else:
+                save_started.clear()
             events.put(("progress", max(0, min(int(percent), 100)), str(message)))
 
         def worker() -> None:
             try:
                 outputs = job(report_progress)
-                events.put(("done", outputs))
+                events.put(("cancelled",) if cancel_requested.is_set() and not save_started.is_set() else ("done", outputs))
+            except JobCancelled:
+                events.put(("cancelled",))
             except Exception as exc:
                 events.put(("error", exc, traceback.format_exc()))
 
@@ -2525,18 +2840,27 @@ class LocalApp:
                         stage_var.set(message)
                         percent_var.set(f"{percent}%")
                         self.status.set(f"{label} {percent}% - {message}")
+                        cancel_button.configure(state="disabled" if save_started.is_set() or cancel_requested.is_set() else "normal")
                     elif event_type == "done":
                         handle_done(event[1])
                         return
                     elif event_type == "error":
                         handle_error(event[1], str(event[2]))
                         return
+                    elif event_type == "cancelled":
+                        finished["value"] = True
+                        self.status.set(f"{label} 취소")
+                        self.log_insert(f"[취소] {label}")
+                        close_dialog()
+                        return
             except queue.Empty:
                 pass
             if not finished["value"]:
                 self.root.after(100, poll_events)
 
-        dialog.protocol("WM_DELETE_WINDOW", block_close)
+        cancel_button = ttk.Button(frame, text="작업 취소", command=request_cancel)
+        cancel_button.pack(anchor="e", pady=(4, 0))
+        dialog.protocol("WM_DELETE_WINDOW", request_cancel)
         self.status.set(f"{label} 실행 중...")
         threading.Thread(target=worker, daemon=True).start()
         poll_events()

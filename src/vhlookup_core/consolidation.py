@@ -526,34 +526,10 @@ class ConsolidationEngine:
                     f"{file_order}번째 파일 열 붙이기 완료: {path.name}",
                 )
             except Exception as exc:
-                result = self._append_columns_by_position(result, reference, path.stem)
-                issues.append(
-                    ValidationIssue(
-                        issue_type="column_merge_by_position",
-                        message="자동 키를 찾지 못해 행 순서대로 오른쪽에 붙였습니다.",
-                        severity="warning",
-                        file_name=path.name,
-                        sheet_name=sheet_name,
-                        details={"reason": str(exc)},
-                    )
-                )
-                mapping_records.append(
-                    {
-                        "역할": "행 순서 기준 열 합치기",
-                        "파일명": path.name,
-                        "시트명": sheet_name,
-                        "원본 컬럼": ", ".join(map(str, reference.columns)),
-                        "표준 컬럼": "",
-                        "신뢰도": 0.0,
-                        "추천 방식": "자동 키 매칭 실패 후 행 번호 순서로 오른쪽에 붙임",
-                        "검토 메모": str(exc),
-                    }
-                )
-                self._emit_progress(
-                    progress_callback,
-                    45 + int(merge_index / merge_total * 35),
-                    f"{file_order}번째 파일 행 순서로 붙임: {path.name}",
-                )
+                raise ValueError(
+                    f"{file_order}번째 파일({path.name})의 열 합치기를 중단했습니다. "
+                    f"키 컬럼을 확인하거나 행 합치기를 선택하세요. 원인: {exc}"
+                ) from exc
 
         self._emit_progress(progress_callback, 84, "결과표 정리 중")
         summary = {
