@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
-from vhlookup_core.keys import KeyRecommender, build_key_series
+from vhlookup_core.keys import KeyRecommender, build_key_series, shared_row_count_column
 from vhlookup_core.mapper import ColumnMapper
 from vhlookup_core.models import KeySpec
 from vhlookup_core.normalization import normalize_header
@@ -36,6 +36,7 @@ class AutoLookupPlanner:
         preferred_reference_key_columns: tuple[str, ...] = (),
         preferred_target_key_columns: tuple[str, ...] = (),
         preferred_value_columns: tuple[str, ...] = (),
+        needs_values: bool = True,
     ) -> AutoLookupPlan:
         warnings: list[str] = []
         evidence_rows: list[dict[str, Any]] = []
@@ -72,9 +73,20 @@ class AutoLookupPlanner:
                 )
         else:
             candidates = self.key_recommender.recommend(reference, target, limit=1)
+            count_column = shared_row_count_column(reference, target)
+            if not candidates and count_column:
+                raise ValueError(
+                    f"양쪽에 함께 있는 열이 '{count_column}'처럼 파일마다 새로 매기는 번호뿐이라 같은 사람인지 알 수 없습니다. "
+                    "이 번호로 맞춰도 되는 자료면 기준열로 직접 고르세요."
+                )
             if not candidates:
                 raise ValueError("자동으로 키 컬럼 후보를 찾지 못했습니다.")
             best = candidates[0]
+            if count_column and max(best.duplicate_ratio_reference, best.duplicate_ratio_target) > 0:
+                warnings.append(
+                    f"'{count_column}'은 파일마다 새로 매기는 번호로 보여 기준열에서 뺐습니다. "
+                    "고른 기준열에는 같은 값이 여러 번 나오니 맞는지 확인하세요."
+                )
             confidence = best.score
             normalization = self.infer_key_normalization(
                 reference,
@@ -103,14 +115,16 @@ class AutoLookupPlanner:
             if normalization == "loose_numeric":
                 warnings.append("앞자리 0 등 표시 형식이 다른 키 값이 있을 수 있습니다.")
 
-        value_columns = self._resolve_value_columns(
-            reference,
-            target,
-            key_spec.reference_key_columns,
-            preferred_value_columns,
+        value_columns = (
+            self._resolve_value_columns(reference, target, key_spec.reference_key_columns, preferred_value_columns)
+            if needs_values
+            else ()
         )
-        if not value_columns:
-            raise ValueError("기준표에서 가져올 컬럼을 자동으로 찾지 못했습니다.")
+        missing_values = [column for column in preferred_value_columns if column not in reference.columns]
+        if needs_values and missing_values:
+            warnings.append(f"가져오려던 열이 기준표에 없습니다: {', '.join(missing_values)}. 가져온 열: {', '.join(map(str, value_columns))}")
+        if needs_values and not value_columns:
+            raise ValueError("붙일 열이 없습니다. 기준열 말고 가져올 열이 있는 파일인지 확인하세요.")
         for value_column in value_columns:
             evidence_rows.append(
                 {
@@ -118,8 +132,8 @@ class AutoLookupPlanner:
                     "기준표 컬럼": value_column,
                     "대상표 컬럼": "",
                     "신뢰도": confidence,
-                    "추천 방식": "대상표에 없는 기준표 컬럼 자동 선택",
-                    "검토 메모": "키 컬럼과 대상표 기존 컬럼을 제외하고 결과에 붙일 값으로 선택했습니다.",
+                    "추천 방식": "붙일 자료에만 있는 열을 자동으로 골랐습니다.",
+                    "검토 메모": "기준값 열과 이미 있는 열은 뺐습니다.",
                 }
             )
 
@@ -161,7 +175,7 @@ class AutoLookupPlanner:
             target,
             preferred_reference_key_columns=preferred_reference_key_columns,
             preferred_target_key_columns=preferred_target_key_columns,
-            preferred_value_columns=tuple(column for column in reference.columns if column not in preferred_reference_key_columns),
+            needs_values=False,
         )
         key_evidence = tuple(row for row in plan.evidence_rows if row.get("역할") == "키 컬럼")
         return AutoLookupPlan(

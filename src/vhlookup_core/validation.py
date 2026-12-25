@@ -6,13 +6,14 @@ from dataclasses import dataclass
 import pandas as pd
 
 from vhlookup_core.models import ValidationIssue
-from vhlookup_core.normalization import display_value, is_blank, normalize_key_parts
+from vhlookup_core.normalization import display_value, is_blank, normalize_key_parts, read_date, read_number
 from vhlookup_core.templates import WorkflowTemplate
 
 
-_NUMERIC_RE = re.compile(r"^-?\d{1,3}(,\d{3})*(\.\d+)?$|^-?\d+(\.\d+)?$")
 _YYYY_MM_RE = re.compile(r"^\d{4}[-./년]\s?(0?[1-9]|1[0-2])\s?(월)?$")
 _MONTH_RE = re.compile(r"^(0?[1-9]|1[0-2])\s?월$")
+# 합치는 동안 행마다 붙이는 원본 위치. 이 도구로 정리한 파일에는 '원본 행 번호' 열이 이미 있어 다른 이름을 쓴다.
+SOURCE_FILE, SOURCE_SHEET, SOURCE_ROW = "__vh_source_file", "__vh_source_sheet", "__vh_source_row"
 
 
 @dataclass(frozen=True)
@@ -41,7 +42,7 @@ class ValidationEngine:
         profile: ValidationProfile,
         file_name: str | None = None,
         sheet_name: str | None = None,
-        row_number_column: str = "원본 행 번호",
+        row_number_column: str = SOURCE_ROW,
     ) -> list[ValidationIssue]:
         issues: list[ValidationIssue] = []
         issues.extend(self._validate_required(frame, profile.required_columns, file_name, sheet_name, row_number_column))
@@ -86,8 +87,8 @@ class ValidationEngine:
                         ValidationIssue(
                             issue_type="required_value_missing",
                             message="필수값이 비어 있습니다.",
-                            file_name=file_name or self._value_at(frame, index, "원본 파일명"),
-                            sheet_name=sheet_name or self._value_at(frame, index, "원본 시트명"),
+                            file_name=file_name or self._value_at(frame, index, SOURCE_FILE),
+                            sheet_name=sheet_name or self._value_at(frame, index, SOURCE_SHEET),
                             row_number=self._row_number(frame, index, row_number_column),
                             column_name=column,
                         )
@@ -109,14 +110,13 @@ class ValidationEngine:
             for index, value in frame[column].items():
                 if is_blank(value):
                     continue
-                text = display_value(value).replace("원", "").strip()
-                if not _NUMERIC_RE.match(text):
+                if read_number(value) is None:
                     issues.append(
                         ValidationIssue(
                             issue_type="numeric_value_invalid",
                             message="금액/수량 컬럼에 숫자가 아닌 값이 있습니다.",
-                            file_name=file_name or self._value_at(frame, index, "원본 파일명"),
-                            sheet_name=sheet_name or self._value_at(frame, index, "원본 시트명"),
+                            file_name=file_name or self._value_at(frame, index, SOURCE_FILE),
+                            sheet_name=sheet_name or self._value_at(frame, index, SOURCE_SHEET),
                             row_number=self._row_number(frame, index, row_number_column),
                             column_name=column,
                         )
@@ -135,20 +135,20 @@ class ValidationEngine:
         for column in columns:
             if column not in frame.columns:
                 continue
-            parsed = pd.to_datetime(frame[column], errors="coerce")
             for index, value in frame[column].items():
-                if is_blank(value):
+                if is_blank(value) or read_date(value) is not None:
                     continue
                 text = display_value(value)
                 if _YYYY_MM_RE.match(text) or _MONTH_RE.match(text):
                     continue
-                if pd.isna(parsed.loc[index]):
+                # 한 칸씩 글자로 읽는다. 열 전체를 읽히면 첫 칸과 형식이 다른 날짜가 틀린 값이 되고, 숫자는 모두 날짜가 된다.
+                if pd.isna(pd.to_datetime(text, errors="coerce")):
                     issues.append(
                         ValidationIssue(
                             issue_type="date_value_invalid",
                             message="날짜로 해석할 수 없는 값입니다.",
-                            file_name=file_name or self._value_at(frame, index, "원본 파일명"),
-                            sheet_name=sheet_name or self._value_at(frame, index, "원본 시트명"),
+                            file_name=file_name or self._value_at(frame, index, SOURCE_FILE),
+                            sheet_name=sheet_name or self._value_at(frame, index, SOURCE_SHEET),
                             row_number=self._row_number(frame, index, row_number_column),
                             column_name=column,
                         )
@@ -174,8 +174,8 @@ class ValidationEngine:
                     ValidationIssue(
                         issue_type="duplicate_business_key",
                         message="같은 기준의 제출 행이 2건 이상 있습니다.",
-                        file_name=file_name or self._value_at(frame, index, "원본 파일명"),
-                        sheet_name=sheet_name or self._value_at(frame, index, "원본 시트명"),
+                        file_name=file_name or self._value_at(frame, index, SOURCE_FILE),
+                        sheet_name=sheet_name or self._value_at(frame, index, SOURCE_SHEET),
                         row_number=self._row_number(frame, index, row_number_column),
                         column_name=" + ".join(columns),
                     )

@@ -14,6 +14,7 @@ IssueSeverity = Literal["info", "warning", "error"]
 class SheetData:
     name: str
     frame: pd.DataFrame
+    left_out_sheets: tuple[str, ...] = ()  # 양식이 같은데 쓰지 않은 시트
 
 
 @dataclass(frozen=True)

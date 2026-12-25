@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,19 +12,56 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from vhlookup_core.excel_comments import make_comment
+from vhlookup_core.excel_output import workbook_writer, write_frame
 from vhlookup_core.header import HeaderDetector
-from vhlookup_core.keys import KeyRecommender, build_key_series, duplicate_ratio, spread_sample
+from vhlookup_core.keys import KeyRecommender, build_key_series, counts_rows, duplicate_ratio, separator_twins, spread_sample
 from vhlookup_core.loader import ExcelLoader
-from vhlookup_core.mapper import ColumnMapper
-from vhlookup_core.normalization import display_value, is_blank, normalize_header, normalize_key_parts
+from vhlookup_core.mapper import ColumnMapper, names_conflict, numbers_differ
+from vhlookup_core.models import SheetData
+from vhlookup_core.normalization import (
+    display_value,
+    is_total_label,
+    normalize_header,
+    normalize_key_parts,
+    only_notation_differs,
+    total_row_mask,
+)
 from vhlookup_core.sheet import SheetDetector
 
 
 COLUMN_SCORE_ROW_LIMIT = 1000
 WIDTH_SCAN_ROW_LIMIT = 200
+CELL_TEXT_LIMIT = 30_000  # 엑셀 한 칸에는 32,767자까지 들어간다.
 LARGE_DIFF_MARK_CELL_LIMIT = 20_000
 MAX_DIFF_COMMENT_COUNT = 20_000
 ProgressCallback = Callable[[int, str], None]
+# 행을 맞출 열의 이름. 앞에 있을수록 먼저 쓴다. 전화번호와 계좌번호는 사람이 그대로여도 바뀐다.
+KEY_NAME_WORDS = ("사번", "직원번호", "사원번호", "기관코드", "학교코드", "코드", "id", "번호")
+CHANGING_NUMBER_WORDS = ("전화", "휴대", "핸드폰", "연락처", "팩스", "내선", "계좌", "우편", "차량")
+SUMMARY_LABELS = {
+    "workflow": "업무",
+    "before_file": "전 파일",
+    "after_file": "후 파일",
+    "before_sheet": "전 파일 시트",
+    "after_sheet": "후 파일 시트",
+    "compare_basis": "비교 기준",
+    "before_rows": "전 파일 행 수",
+    "after_rows": "후 파일 행 수",
+    "matched_column_count": "비교한 컬럼 수",
+    "changed_cell_count": "값이 달라진 셀 수",
+    "notation_only_cell_count": "값은 같고 표기만 다른 셀 수(쉼표, 날짜 기호 등)",
+    "missing_row_count": "후 파일에서 빠진 행 수",
+    "added_row_count": "후 파일에 추가된 행 수",
+    "before_only_column_count": "전 파일에만 있는 컬럼 수",
+    "after_only_column_count": "후 파일에만 있는 컬럼 수",
+    "matched_key_count": "양쪽에 모두 있는 기준값 수",
+    "blank_key_rows_before": "전 파일의 기준값 빈 행 수",
+    "blank_key_rows_after": "후 파일의 기준값 빈 행 수",
+    "key_match_rate": "기준값 일치 비율",
+    "comparison_warning": "주의",
+    "sheet_notice": "비교하지 않은 시트",
+    "renumbered_columns": "값을 비교하지 않은 열(새로 매긴 번호, 원본 파일명)",
+}
 
 
 @dataclass
@@ -43,6 +82,10 @@ class WorkbookDiffResult:
     summary: dict[str, Any]
     comments: list[CellComment] = field(default_factory=list)
     before_to_after: dict[str, str] = field(default_factory=dict)
+    before_rows: list[int] = field(default_factory=list)  # 표의 순번마다 원본 엑셀의 행 번호
+    after_rows: list[int] = field(default_factory=list)
+    key_columns: tuple[str, ...] = ()  # 행을 맞춘 기준열. 비어 있으면 행 순서로 비교했다.
+    key_notes: list[dict[str, object]] = field(default_factory=list)  # 적은 모양만 다른 기준값. 확인사항에 넣을 줄
 
 
 class WorkbookDiffEngine:
@@ -70,13 +113,21 @@ class WorkbookDiffEngine:
         key_columns: tuple[str, ...] | None = None,
         max_rows_per_file: int | None = None,
         progress_callback: ProgressCallback | None = None,
+        expected_key_columns: tuple[str, ...] = (),
     ) -> WorkbookDiffResult:
+        """전/후 파일을 비교한다. expected_key_columns는 미리보기에서 보여 준 기준열로, 전체 자료에서 쓸 수 없으면 행 순서로 바꾸지 않고 멈춘다."""
         before_path = Path(before_file)
         after_path = Path(after_file)
         self._emit_progress(progress_callback, 8, "수정 전 파일 읽는 중")
-        before_frame, before_sheet = self._load_table(before_path, scan_rows, max_rows=max_rows_per_file)
+        before_choices = self.sheet_detector.same_form_sheets(self.loader.load(before_path, max_rows=max_rows_per_file))
         self._emit_progress(progress_callback, 22, "수정 후 파일 읽는 중")
-        after_frame, after_sheet = self._load_table(after_path, scan_rows, max_rows=max_rows_per_file)
+        after_choices = self.sheet_detector.same_form_sheets(self.loader.load(after_path, max_rows=max_rows_per_file))
+        # '1월'은 '1월'과 비교한다. 따로 고르면 자료가 많은 달이 뽑혀 다른 달끼리 비교하게 된다.
+        shared_names = [sheet.name for sheet in before_choices if sheet.name in {other.name for other in after_choices}]
+        before_sheet = self.sheet_detector.pick(before_choices, prefer=shared_names)
+        after_sheet = self.sheet_detector.pick(after_choices, prefer=shared_names)
+        before_frame, before_rows = self._table(before_sheet, scan_rows)
+        after_frame, after_rows = self._table(after_sheet, scan_rows)
 
         self._emit_progress(progress_callback, 38, "전/후 컬럼 매칭 중")
         before_to_after = {} if replace_column_mapping else self.suggest_column_mapping(before_frame, after_frame)
@@ -102,47 +153,71 @@ class WorkbookDiffEngine:
             missing_keys = [column for column in key_columns if column not in common_columns]
             if missing_keys:
                 raise ValueError(f"선택한 비교 기준열을 양쪽 파일에서 찾지 못했습니다: {', '.join(missing_keys)}")
+        # 합계 줄은 사번이 비어 있어도 되고 소계는 여러 번 나온다. 기준열을 선택하거나 검사할 때는 빼고, 줄 이름으로 따로 맞춘다.
+        before_totals, after_totals = total_row_mask(before_frame), total_row_mask(after_frame)
         resolved_key_columns = tuple(key_columns or ())
         if not resolved_key_columns:
-            resolved_key_columns = self._choose_key_columns(before_frame, after_aligned, common_columns)
+            resolved_key_columns = self._choose_key_columns(before_frame[~before_totals], after_aligned[~after_totals], common_columns)
+        if not resolved_key_columns and expected_key_columns:
+            before_keys = build_key_series(before_frame, expected_key_columns, "loose_numeric")[~before_totals]
+            after_keys = build_key_series(after_aligned, expected_key_columns, "loose_numeric")[~after_totals]
+            bad_rows = self._bad_key_rows(before_keys, after_keys, before_rows, after_rows, blank=None)
+            reason = f"이 값이 겹치거나 빈 행이 있습니다({bad_rows})" if bad_rows else "두 파일의 이 값이 절반도 맞지 않습니다"
+            raise ValueError(
+                f"앞부분 미리보기에서는 '{', '.join(expected_key_columns)}'(으)로 행을 맞췄지만 전체 자료에는 {reason}. "
+                "행 순서로 비교하면 모든 행이 달라진 것으로 나올 수 있어 멈췄습니다. 원본에서 그 행을 고치거나 '컬럼 매칭 수정'에서 다른 기준열을 선택하세요."
+            )
         compare_columns = [column for column in common_columns if column not in resolved_key_columns]
+        # 한 사람이 빠지면 그 아래 연번이 모두 바뀌고, 이 도구로 정리한 파일은 '원본 파일명'이 모두 다르다.
+        # 기준열로 행을 맞췄으면 그런 차이는 알리지 않는다.
+        renumbered_columns = [
+            column
+            for column in compare_columns
+            if resolved_key_columns
+            and all(
+                counts_rows(column, values) or (column == "원본 파일명" and values.nunique() <= 1)
+                for values in (before_frame.loc[~before_totals, column], after_aligned.loc[~after_totals, column])
+            )
+        ]
+        compare_columns = [column for column in compare_columns if column not in renumbered_columns]
 
         diff_rows: list[dict[str, Any]] = []
         row_rows: list[dict[str, Any]] = []
         comments: list[CellComment] = []
+        key_notes: list[dict[str, object]] = []
 
         if resolved_key_columns:
             key_normalization = self._infer_key_normalization(before_frame, after_aligned, resolved_key_columns)
             before_keys = build_key_series(before_frame, resolved_key_columns, key_normalization)
             after_keys = build_key_series(after_aligned, resolved_key_columns, key_normalization)
-            duplicate_before = int(before_keys[before_keys != ""].duplicated(keep=False).sum())
-            duplicate_after = int(after_keys[after_keys != ""].duplicated(keep=False).sum())
-            blank_before = int((before_keys == "").sum())
-            blank_after = int((after_keys == "").sum())
-            if duplicate_before or duplicate_after:
+            self._name_total_rows((before_keys, before_frame, before_totals), (after_keys, after_frame, after_totals))
+            duplicated = self._bad_key_rows(before_keys, after_keys, before_rows, after_rows, blank=False)
+            if duplicated:
                 raise ValueError(
-                    "비교 기준열에 중복값이 있어 행을 정확히 대조할 수 없습니다. "
-                    f"전 파일 {duplicate_before}행, 후 파일 {duplicate_after}행이 중복됩니다. "
-                    "중복되지 않는 기준열이나 복합 키를 선택하세요."
+                    f"비교 기준열에 중복값이 있어 행을 정확히 대조할 수 없습니다({duplicated}). "
+                    "원본에서 그 행을 확인하고, 겹치지 않는 기준열을 선택하거나 기준열을 두 개 선택하세요."
                 )
-            if blank_before or blank_after:
+            blank_rows = self._bad_key_rows(before_keys, after_keys, before_rows, after_rows, blank=True)
+            if blank_rows:
                 raise ValueError(
-                    "비교 기준열에 빈 값이 있어 일부 행이 누락될 수 있습니다. "
-                    f"전 파일 {blank_before}행, 후 파일 {blank_after}행이 비어 있습니다. "
-                    "값이 모두 채워진 기준열을 선택하세요."
+                    f"비교 기준열에 빈 값이 있어 일부 행이 누락될 수 있습니다({blank_rows}). "
+                    "원본에서 그 행의 값을 채우거나 값이 모두 있는 기준열을 선택하세요."
                 )
+            key_notes = self._key_notes(before_frame, after_aligned, before_keys, after_keys, resolved_key_columns, before_rows, after_rows)
             self._emit_progress(progress_callback, 58, "키 기준으로 행과 셀 비교 중")
-            self._compare_by_key(
+            notation_only_count = self._compare_by_key(
                 before_frame,
                 after_frame,
                 after_aligned,
                 before_to_after,
-                resolved_key_columns,
-                key_normalization,
+                before_keys,
+                after_keys,
                 compare_columns,
                 diff_rows,
                 row_rows,
                 comments,
+                before_rows,
+                after_rows,
                 progress_callback,
             )
             compare_basis = "키 컬럼: " + ", ".join(resolved_key_columns)
@@ -155,7 +230,7 @@ class WorkbookDiffEngine:
             }
         else:
             self._emit_progress(progress_callback, 58, "행 순서 기준으로 셀 비교 중")
-            self._compare_by_position(
+            notation_only_count = self._compare_by_position(
                 before_frame,
                 after_frame,
                 after_aligned,
@@ -164,6 +239,8 @@ class WorkbookDiffEngine:
                 diff_rows,
                 row_rows,
                 comments,
+                before_rows,
+                after_rows,
                 progress_callback,
             )
             compare_basis = "행 순서"
@@ -187,19 +264,27 @@ class WorkbookDiffEngine:
             "workflow": "전/후 파일 검증",
             "before_file": str(before_path),
             "after_file": str(after_path),
-            "before_sheet": before_sheet,
-            "after_sheet": after_sheet,
+            "before_sheet": before_sheet.name,
+            "after_sheet": after_sheet.name,
             "compare_basis": compare_basis,
             "before_rows": len(before_frame),
             "after_rows": len(after_frame),
             "matched_column_count": len(common_columns),
             "changed_cell_count": sum(1 for row in diff_rows if row["상태"] == "값 다름"),
+            "notation_only_cell_count": notation_only_count,
             "missing_row_count": sum(1 for row in row_rows if row["상태"] == "후 파일에 행 없음"),
             "added_row_count": sum(1 for row in row_rows if row["상태"] == "전 파일에 없던 행"),
             "before_only_column_count": len(before_only_columns),
             "after_only_column_count": len(after_only_columns),
             **key_review,
         }
+        # CSV의 시트 이름은 파일 이름이라 달라도 알리지 않는다.
+        from_workbooks = all(path.suffix.lower() != ".csv" for path in (before_path, after_path))
+        sheet_notice = self._sheet_notice(before_sheet, after_sheet, from_workbooks)
+        if sheet_notice:
+            summary["sheet_notice"] = sheet_notice
+        if renumbered_columns:
+            summary["renumbered_columns"] = ", ".join(map(str, renumbered_columns))
         self._emit_progress(progress_callback, 82, "비교 결과 정리 중")
         return WorkbookDiffResult(
             before_frame=before_frame,
@@ -210,7 +295,93 @@ class WorkbookDiffEngine:
             summary=summary,
             comments=comments,
             before_to_after=before_to_after,
+            before_rows=before_rows,
+            after_rows=after_rows,
+            key_columns=resolved_key_columns,
+            key_notes=key_notes,
         )
+
+    def _name_total_rows(self, *tables: tuple[pd.Series, pd.DataFrame, pd.Series]) -> None:
+        """합계 줄의 맞출 값을 '인사과 소계'처럼 줄에 적힌 글자로 바꾼다. 같은 이름이 또 나오면 차례를 붙인다."""
+
+        def names(frame: pd.DataFrame, totals: pd.Series, whole_line: bool) -> dict[int, str]:
+            found = {}
+            for index in frame.index[totals]:
+                texts = [display_value(value) for value in frame.loc[index].tolist()]
+                label = next(position for position, text in enumerate(texts) if is_total_label(text))
+                # '소계 | 인사과'처럼 부서가 뒤에 있으면 뒤의 글자까지 본다. 숫자가 든 칸은 값이라 뺀다.
+                rest = [text for text in texts[label + 1 :] if whole_line and not re.search(r"\d", text)]
+                found[index] = " ".join(text for text in [*texts[: label + 1], *rest] if text)
+            return found
+
+        by_label = [names(frame, totals, whole_line=False) for _keys, frame, totals in tables]
+        repeated = any(len(set(found.values())) < len(found) for found in by_label)
+        for (keys, frame, totals), found in zip(tables, by_label):
+            seen: Counter[str] = Counter()
+            for index, name in (names(frame, totals, whole_line=True) if repeated else found).items():
+                seen[name] += 1
+                keys[index] = name if seen[name] == 1 else f"{name} ({seen[name]}번째)"
+
+    def _bad_key_rows(
+        self,
+        before_keys: pd.Series,
+        after_keys: pd.Series,
+        before_rows: list[int],
+        after_rows: list[int],
+        blank: bool | None,
+    ) -> str:
+        """기준값이 겹치거나(blank=False) 빈(blank=True) 행을 원본 행 번호로 적는다. None이면 둘 다, 없으면 빈 글자다."""
+        parts = []
+        for label, keys, rows in (("전 파일", before_keys, before_rows), ("후 파일", after_keys, after_rows)):
+            empty = keys == ""
+            bad = empty if blank else ~empty & keys.duplicated(keep=False)
+            found = [rows[index] for index in keys.index[bad | empty if blank is None else bad]]
+            if found:
+                more = f" 외 {len(found) - 5}행" if len(found) > 5 else ""
+                parts.append(f"{label} " + ", ".join(f"{row}행" for row in found[:5]) + more)
+        return " / ".join(parts)
+
+    def _key_notes(
+        self,
+        before_frame: pd.DataFrame,
+        after_aligned: pd.DataFrame,
+        before_keys: pd.Series,
+        after_keys: pd.Series,
+        key_columns: tuple[str, ...],
+        before_rows: list[int],
+        after_rows: list[int],
+    ) -> list[dict[str, object]]:
+        """적은 모양만 다른 기준값. 앞자리 0은 같은 행으로 비교했고, 공백과 하이픈은 다른 행으로 두었다."""
+        before_text = build_key_series(before_frame, key_columns)
+        after_text = build_key_series(after_aligned, key_columns)
+
+        def note(status: str, pairs: list[tuple[int, int]], check: str) -> dict[str, object]:
+            shown = [(before_text[left].replace("\x1f", " / "), after_text[right].replace("\x1f", " / "), left, right) for left, right in pairs[:5]]
+            more = f" 외 {len(pairs) - 5}행" if len(pairs) > 5 else ""
+            return {
+                "구분": "기준값 표기",
+                "상태": status,
+                "비교 기준": ", ".join(left for left, *_rest in shown) + more,
+                "컬럼명": ", ".join(key_columns),
+                "전 값": ", ".join(f"'{item[0]}'" for item in shown) + more,
+                "후 값": ", ".join(f"'{item[1]}'" for item in shown) + more,
+                "위치": f"전 파일 {', '.join(f'{before_rows[item[2]]}행' for item in shown)}{more} / 후 파일 {', '.join(f'{after_rows[item[3]]}행' for item in shown)}{more}",
+                "확인할 점": check,
+            }
+
+        notes = [
+            note("공백·하이픈·대소문자만 다름", [pair], "빠진 행과 추가된 행으로 나눠 적었습니다. 같은 대상이면 기준값을 똑같이 적은 뒤 다시 비교하세요.")
+            for pair in separator_twins(before_keys, after_keys).items()
+        ]
+        after_index = {key: index for index, key in after_keys.items() if key}
+        zeros = [
+            (index, after_index[key])
+            for index, key in before_keys.items()
+            if key in after_index and before_text[index] and before_text[index] != after_text[after_index[key]] and key.replace("\x1f", "").isdecimal()
+        ]
+        if zeros:
+            notes.append(note("앞자리 0만 다름", zeros, f"{len(zeros)}행은 앞자리 0만 달라 같은 대상으로 보고 비교했습니다. 후 파일에서 0이 사라진 것이면 되살리세요."))
+        return notes
 
     def _emit_progress(self, callback: ProgressCallback | None, percent: int, message: str) -> None:
         if callback is None:
@@ -221,11 +392,29 @@ class WorkbookDiffEngine:
         column_mapping = self.mapper.map_columns(list(after_frame.columns), list(before_frame.columns), threshold=0.72)
         return self._with_data_overlap_column_mapping(before_frame, after_frame, dict(column_mapping.target_to_source))
 
-    def _load_table(self, path: Path, scan_rows: int | str, max_rows: int | None = None) -> tuple[pd.DataFrame, str]:
-        source = self.loader.load(path, max_rows=max_rows)
-        sheet = self.sheet_detector.select(source)
+    def _table(self, sheet: SheetData, scan_rows: int | str) -> tuple[pd.DataFrame, list[int]]:
         detection = self.header_detector.detect(sheet, scan_rows=scan_rows)
-        return self.header_detector.apply(sheet, detection), sheet.name
+        return self.header_detector.apply(sheet, detection), self.header_detector.source_rows(sheet, detection)
+
+    def _sheet_notice(self, before_sheet: SheetData, after_sheet: SheetData, from_workbooks: bool) -> str:
+        """양식이 같은 시트가 더 있을 때 무엇을 비교했는지 알리는 말. 없으면 빈 글자다."""
+        left_out = [
+            label + " " + ", ".join(f"'{name}'" for name in sheet.left_out_sheets)
+            for label, sheet in (("전 파일", before_sheet), ("후 파일", after_sheet))
+            if sheet.left_out_sheets
+        ]
+        if not left_out:
+            # 시트가 하나씩이어도 '1월'과 '2월'이면 알린다. 엑셀이 붙인 이름(Sheet1)은 뜻이 없어 뺀다.
+            given = not any(re.fullmatch(r"(?i)(?:sheet|시트)\s*\d+", sheet.name) for sheet in (before_sheet, after_sheet))
+            if from_workbooks and given and numbers_differ(before_sheet.name, after_sheet.name):
+                return f"시트 이름이 다릅니다(전 파일 '{before_sheet.name}', 후 파일 '{after_sheet.name}'). 같은 기간의 자료를 비교하려던 것이면 파일을 확인하세요."
+            return ""
+        used = (
+            f"두 파일의 '{before_sheet.name}' 시트만 비교했습니다."
+            if before_sheet.name == after_sheet.name
+            else f"이름이 다른 시트를 비교했습니다(전 파일 '{before_sheet.name}', 후 파일 '{after_sheet.name}'). 같은 자료인지 확인하세요."
+        )
+        return f"{used} 비교하지 않은 시트: {' / '.join(left_out)}"
 
     def _choose_key_columns(
         self,
@@ -233,11 +422,20 @@ class WorkbookDiffEngine:
         after_frame: pd.DataFrame,
         common_columns: list[str],
     ) -> tuple[str, ...]:
+        counted = [
+            column
+            for column in common_columns
+            if counts_rows(column, before_frame[column]) and counts_rows(column, after_frame[column])
+        ]
+        ranks = {}
         for column in common_columns:
-            normalized = normalize_header(column)
-            if any(keyword in normalized for keyword in ("사번", "직원번호", "기관코드", "학교코드", "코드", "id", "번호")):
-                if self._is_good_key(before_frame[column], after_frame[column]):
-                    return (column,)
+            name = normalize_header(column)
+            rank = next((rank for rank, word in enumerate(KEY_NAME_WORDS) if word in name), None)
+            if rank is not None and column not in counted and not any(word in name for word in CHANGING_NUMBER_WORDS):
+                ranks[column] = rank
+        for column in sorted(ranks, key=ranks.get):
+            if self._is_good_key(before_frame[column], after_frame[column]):
+                return (column,)
         if not common_columns:
             return ()
         candidates = self.key_recommender.recommend(
@@ -252,6 +450,9 @@ class WorkbookDiffEngine:
                         for frame, columns in ((before_frame, candidates[0].reference_columns),
                                                (after_frame, candidates[0].target_columns)))):
             return candidates[0].reference_columns
+        # 다른 기준이 없고 행 수가 같으면 연번으로 맞춘다. 행 수가 다르면 번호가 밀렸을 수 있어 행 순서로 비교하고 알린다.
+        if len(before_frame) == len(after_frame):
+            return next(((column,) for column in counted if self._is_good_key(before_frame[column], after_frame[column])), ())
         return ()
 
     def _is_good_key(self, before: pd.Series, after: pd.Series) -> bool:
@@ -297,7 +498,7 @@ class WorkbookDiffEngine:
             best_after_column = ""
             best_score = 0.0
             for after_column in after_sample.columns:
-                if after_column in used_after_columns:
+                if after_column in used_after_columns or names_conflict(before_column, after_column):
                     continue
                 score = self._column_data_score(before_sample[before_column], after_sample[after_column])
                 if score > best_score:
@@ -339,31 +540,31 @@ class WorkbookDiffEngine:
         after_frame: pd.DataFrame,
         after_aligned: pd.DataFrame,
         before_to_after: dict[str, str],
-        key_columns: tuple[str, ...],
-        key_normalization: str,
+        before_keys: pd.Series,
+        after_keys: pd.Series,
         compare_columns: list[str],
         diff_rows: list[dict[str, Any]],
         row_rows: list[dict[str, Any]],
         comments: list[CellComment],
+        before_rows: list[int],
+        after_rows: list[int],
         progress_callback: ProgressCallback | None = None,
-    ) -> None:
-        before_keys = build_key_series(before_frame, key_columns, key_normalization)
-        after_keys = build_key_series(after_aligned, key_columns, key_normalization)
-        if before_keys[before_keys != ""].duplicated().any() or after_keys[after_keys != ""].duplicated().any():
-            raise ValueError("비교 기준열에 중복값이 있습니다. 고유한 기준열이나 복합 키를 선택하세요.")
+    ) -> int:
         before_map = {key: index for index, key in before_keys.items() if key}
         after_map = {key: index for index, key in after_keys.items() if key}
         all_keys = list(dict.fromkeys([*before_map.keys(), *after_map.keys()]))
         before_values = before_frame.loc[:, compare_columns].to_numpy(dtype=object)
         after_values = after_aligned.loc[:, compare_columns].to_numpy(dtype=object)
+        notation_only_count = 0
 
         for key_index, key in enumerate(all_keys):
             if key_index % 1000 == 0:
                 self._emit_progress(progress_callback, 58 + int(key_index / max(len(all_keys), 1) * 20), "키 기준으로 행과 셀 비교 중")
             before_index = before_map.get(key)
             after_index = after_map.get(key)
+            key = key.replace("\x1f", " / ")  # 복합 키 구분 문자는 엑셀에 쓸 수 없다
             if before_index is None:
-                row_rows.append({"상태": "전 파일에 없던 행", "비교 기준": key, "전 파일 행": "", "후 파일 행": int(after_index) + 2})
+                row_rows.append({"상태": "전 파일에 없던 행", "비교 기준": key, "전 파일 행": "", "후 파일 행": after_rows[after_index]})
                 after_column = str(after_frame.columns[0])
                 diff_rows.append(
                     {
@@ -372,7 +573,7 @@ class WorkbookDiffEngine:
                         "컬럼명": "",
                         "전 값": "",
                         "후 값": "",
-                        "후 파일 셀": f"{after_column}{int(after_index) + 2}",
+                        "후 파일 셀": f"{after_rows[after_index]}행",
                     }
                 )
                 self._append_comment(
@@ -386,7 +587,7 @@ class WorkbookDiffEngine:
                 )
                 continue
             if after_index is None:
-                row_rows.append({"상태": "후 파일에 행 없음", "비교 기준": key, "전 파일 행": int(before_index) + 2, "후 파일 행": ""})
+                row_rows.append({"상태": "후 파일에 행 없음", "비교 기준": key, "전 파일 행": before_rows[before_index], "후 파일 행": ""})
                 diff_rows.append(
                     {
                         "상태": "후 파일에 행 없음",
@@ -399,9 +600,9 @@ class WorkbookDiffEngine:
                 )
                 continue
             row_rows.append(
-                {"상태": "양쪽 모두 있음", "비교 기준": key, "전 파일 행": int(before_index) + 2, "후 파일 행": int(after_index) + 2}
+                {"상태": "양쪽 모두 있음", "비교 기준": key, "전 파일 행": before_rows[before_index], "후 파일 행": after_rows[after_index]}
             )
-            self._compare_cells(
+            notation_only_count += self._compare_cells(
                 before_values,
                 after_values,
                 before_to_after,
@@ -411,7 +612,9 @@ class WorkbookDiffEngine:
                 compare_columns,
                 diff_rows,
                 comments,
+                after_rows,
             )
+        return notation_only_count
 
     def _compare_by_position(
         self,
@@ -423,17 +626,22 @@ class WorkbookDiffEngine:
         diff_rows: list[dict[str, Any]],
         row_rows: list[dict[str, Any]],
         comments: list[CellComment],
+        before_rows: list[int],
+        after_rows: list[int],
         progress_callback: ProgressCallback | None = None,
-    ) -> None:
+    ) -> int:
         max_rows = max(len(before_frame), len(after_frame))
+        notation_only_count = 0
         before_values = before_frame.loc[:, compare_columns].to_numpy(dtype=object)
         after_values = after_aligned.loc[:, compare_columns].to_numpy(dtype=object)
         for index in range(max_rows):
             if index % 1000 == 0:
                 self._emit_progress(progress_callback, 58 + int(index / max(max_rows, 1) * 20), "행 순서 기준으로 셀 비교 중")
-            key = f"{index + 2}행"
+            before_row = before_rows[index] if index < len(before_rows) else ""
+            after_row = after_rows[index] if index < len(after_rows) else ""
+            key = f"{after_row or before_row}행"
             if index >= len(before_frame):
-                row_rows.append({"상태": "전 파일에 없던 행", "비교 기준": key, "전 파일 행": "", "후 파일 행": index + 2})
+                row_rows.append({"상태": "전 파일에 없던 행", "비교 기준": key, "전 파일 행": "", "후 파일 행": after_row})
                 after_column = str(after_frame.columns[0])
                 diff_rows.append(
                     {
@@ -442,7 +650,7 @@ class WorkbookDiffEngine:
                         "컬럼명": "",
                         "전 값": "",
                         "후 값": "",
-                        "후 파일 셀": f"{after_column}{index + 2}",
+                        "후 파일 셀": f"{after_row}행",
                     }
                 )
                 self._append_comment(
@@ -456,7 +664,7 @@ class WorkbookDiffEngine:
                 )
                 continue
             if index >= len(after_frame):
-                row_rows.append({"상태": "후 파일에 행 없음", "비교 기준": key, "전 파일 행": index + 2, "후 파일 행": ""})
+                row_rows.append({"상태": "후 파일에 행 없음", "비교 기준": key, "전 파일 행": before_row, "후 파일 행": ""})
                 diff_rows.append(
                     {
                         "상태": "후 파일에 행 없음",
@@ -468,8 +676,8 @@ class WorkbookDiffEngine:
                     }
                 )
                 continue
-            row_rows.append({"상태": "양쪽 모두 있음", "비교 기준": key, "전 파일 행": index + 2, "후 파일 행": index + 2})
-            self._compare_cells(
+            row_rows.append({"상태": "양쪽 모두 있음", "비교 기준": key, "전 파일 행": before_row, "후 파일 행": after_row})
+            notation_only_count += self._compare_cells(
                 before_values,
                 after_values,
                 before_to_after,
@@ -479,7 +687,9 @@ class WorkbookDiffEngine:
                 compare_columns,
                 diff_rows,
                 comments,
+                after_rows,
             )
+        return notation_only_count
 
     def _compare_cells(
         self,
@@ -492,16 +702,22 @@ class WorkbookDiffEngine:
         compare_columns: list[str],
         diff_rows: list[dict[str, Any]],
         comments: list[CellComment],
-    ) -> None:
+        after_rows: list[int],
+    ) -> int:
+        """다른 칸을 적고, 값은 같은데 표기만 다른 칸의 수를 돌려준다."""
+        notation_only_count = 0
         for column_index, column in enumerate(compare_columns):
             before_value = before_values[before_index, column_index]
             after_value = after_values[after_index, column_index]
-            if self._same_value(before_value, after_value):
-                continue
-            after_column = before_to_after.get(column, column)
-            cell_address = f"{after_column}{after_index + 2}"
             before_text = display_value(before_value)
             after_text = display_value(after_value)
+            if before_text == after_text:
+                continue
+            if only_notation_differs(before_value, after_value):
+                notation_only_count += 1
+                continue
+            after_column = before_to_after.get(column, column)
+            cell_address = f"{after_rows[after_index]}행 {after_column} 열"
             diff_rows.append(
                 {
                     "상태": "값 다름",
@@ -520,16 +736,12 @@ class WorkbookDiffEngine:
                     message=f"전 값: {before_text}\n후 값: {after_text}",
                 ),
             )
+        return notation_only_count
 
     def _append_comment(self, comments: list[CellComment], comment: CellComment) -> None:
         if len(comments) >= MAX_DIFF_COMMENT_COUNT:
             return
         comments.append(comment)
-
-    def _same_value(self, before_value: object, after_value: object) -> bool:
-        if is_blank(before_value) and is_blank(after_value):
-            return True
-        return display_value(before_value) == display_value(after_value)
 
 
 class WorkbookDiffReportWriter:
@@ -538,10 +750,10 @@ class WorkbookDiffReportWriter:
 
     def write_xlsx(self, result: WorkbookDiffResult, path: str | Path) -> Path:
         output_path = Path(path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-            self._annotated_after_frame(result).to_excel(writer, sheet_name="후파일_메모", index=False)
-            self._review_frame(result).to_excel(writer, sheet_name="확인사항", index=False)
+        sources = [result.summary[name] for name in ("before_file", "after_file") if result.summary.get(name)]
+        with workbook_writer(output_path, sources) as writer:
+            write_frame(writer, self._annotated_after_frame(result), "후파일_메모")
+            write_frame(writer, self._review_frame(result), "확인사항")
             self._apply_comments(writer.book, result)
             self._apply_row_highlights(writer.book, result)
             self._style_workbook(writer.book)
@@ -564,15 +776,10 @@ class WorkbookDiffReportWriter:
             return []
 
         after_to_before = {after_column: before_column for before_column, after_column in result.before_to_after.items()}
+        before_index_by_row = {row: index for index, row in enumerate(result.before_rows)}
         rows: list[dict[str, object]] = []
-        for _, missing_row in missing.iterrows():
-            try:
-                before_index = int(missing_row.get("전 파일 행", "")) - 2
-            except (TypeError, ValueError):
-                continue
-            if not 0 <= before_index < len(result.before_frame):
-                continue
-
+        for before_row in missing["전 파일 행"]:
+            before_index = before_index_by_row[before_row]
             row: dict[str, object] = {}
             for display_column in display_columns:
                 before_column = after_to_before.get(
@@ -586,6 +793,16 @@ class WorkbookDiffReportWriter:
     def _review_frame(self, result: WorkbookDiffResult) -> pd.DataFrame:
         rows: list[dict[str, object]] = []
         columns = ["구분", "상태", "비교 기준", "컬럼명", "전 값", "후 값", "위치", "확인할 점"]
+        if result.summary.get("sheet_notice"):
+            rows.append(
+                {
+                    "구분": "비교하지 않은 시트",
+                    "상태": "확인 필요",
+                    "확인할 점": f"{result.summary['sheet_notice']}. 나머지 시트도 비교하려면 시트마다 파일로 나눠 다시 검증하세요.",
+                }
+            )
+
+        rows.extend(result.key_notes)
 
         for _, diff_row in result.diff_frame.iterrows():
             if not str(diff_row.get("컬럼명", "") or "").strip():
@@ -598,40 +815,53 @@ class WorkbookDiffReportWriter:
                     "컬럼명": diff_row.get("컬럼명", ""),
                     "전 값": diff_row.get("전 값", ""),
                     "후 값": diff_row.get("후 값", ""),
-                    "위치": diff_row.get("후 파일 셀", ""),
+                    "위치": f"후 파일 {diff_row.get('후 파일 셀', '')}",
                     "확인할 점": "첫 시트의 색칠된 셀 메모를 확인하세요.",
                 }
             )
 
+        before_index_by_row = {row: index for index, row in enumerate(result.before_rows)}
+        after_index_by_row = {row: index for index, row in enumerate(result.after_rows)}
         for _, row_diff in result.row_frame.iterrows():
             status = str(row_diff.get("상태", ""))
-            detail = ""
+            if status == "양쪽 모두 있음":
+                continue
             if status == "후 파일에 행 없음":
-                detail = self._before_row_detail(result, row_diff.get("전 파일 행", ""))
+                detail = {"전 값": self._row_detail(result.before_frame, before_index_by_row[row_diff["전 파일 행"]]), "후 값": ""}
+                place = f"전 파일 {row_diff['전 파일 행']}행"
+                check = "전 파일에만 있는 행입니다. 빠진 것인지 확인하세요."
+            else:
+                detail = {"전 값": "", "후 값": self._row_detail(result.after_frame, after_index_by_row[row_diff["후 파일 행"]])}
+                place = f"후 파일 {row_diff['후 파일 행']}행"
+                check = "후 파일에만 있는 행입니다. 새로 추가된 것이 맞는지 확인하세요."
             rows.append(
                 {
                     "구분": "행 추가/누락",
                     "상태": status,
                     "비교 기준": row_diff.get("비교 기준", ""),
                     "컬럼명": "",
-                    "전 값": detail,
-                    "후 값": "",
-                    "위치": f"전 {row_diff.get('전 파일 행', '')} / 후 {row_diff.get('후 파일 행', '')}",
-                    "확인할 점": "한쪽 파일에만 있는 행입니다. 누락인지 추가 대상인지 확인하세요.",
+                    **detail,
+                    "위치": place,
+                    "확인할 점": check,
                 }
             )
 
         for _, column_diff in result.column_frame.iterrows():
+            linked = column_diff.get("상태", "") == "양쪽 모두 있음"
+            if linked and column_diff.get("전 파일 컬럼", "") == column_diff.get("후 파일 컬럼", ""):
+                continue
             rows.append(
                 {
-                    "구분": "컬럼 변경",
+                    "구분": "컬럼 연결" if linked else "컬럼 변경",
                     "상태": column_diff.get("상태", ""),
                     "비교 기준": "",
                     "컬럼명": f"{column_diff.get('전 파일 컬럼', '')} / {column_diff.get('후 파일 컬럼', '')}",
                     "전 값": "",
                     "후 값": "",
                     "위치": "",
-                    "확인할 점": "컬럼명이 바뀐 것인지, 실제로 추가/삭제된 것인지 확인하세요.",
+                    "확인할 점": "이름이 다른 두 컬럼을 같은 것으로 보고 비교했습니다. 맞는지 확인하세요."
+                    if linked
+                    else "컬럼명이 바뀐 것인지, 실제로 추가/삭제된 것인지 확인하세요.",
                 }
             )
 
@@ -653,11 +883,11 @@ class WorkbookDiffReportWriter:
             rows.append(
                 {
                     "구분": "점검 요약",
-                    "상태": key,
+                    "상태": SUMMARY_LABELS.get(key, key),
                     "비교 기준": "",
                     "컬럼명": "",
                     "전 값": "",
-                    "후 값": value,
+                    "후 값": Path(value).name if key in {"before_file", "after_file"} else value,
                     "위치": "",
                     "확인할 점": "",
                 }
@@ -678,22 +908,12 @@ class WorkbookDiffReportWriter:
             )
         return pd.DataFrame(rows, columns=columns)
 
-    def _before_row_detail(self, result: WorkbookDiffResult, before_row_number: object) -> str:
-        try:
-            before_index = int(before_row_number) - 2
-        except (TypeError, ValueError):
-            return ""
-        if not 0 <= before_index < len(result.before_frame):
-            return ""
-        row = result.before_frame.loc[before_index]
-        parts = []
-        for column, value in row.items():
-            text = display_value(value)
-            if text:
-                parts.append(f"{column}={text}")
-            if len(parts) >= 12:
-                break
-        return "; ".join(parts)
+    def _row_detail(self, frame: pd.DataFrame, index: int) -> str:
+        parts = [f"{column}={text}" for column, value in frame.loc[index].items() if (text := display_value(value))]
+        detail = "; ".join(parts)
+        if len(detail) <= CELL_TEXT_LIMIT:
+            return detail
+        return detail[:CELL_TEXT_LIMIT] + " (뒤쪽은 줄임. 원본 파일에서 확인하세요.)"
 
     def _guide_frame(self, result: WorkbookDiffResult) -> pd.DataFrame:
         return pd.DataFrame(
@@ -730,54 +950,6 @@ class WorkbookDiffReportWriter:
             return pd.DataFrame(columns=columns)
         return frame
 
-    def _changed_rows_frame(self, result: WorkbookDiffResult) -> pd.DataFrame:
-        if result.after_frame.empty:
-            return pd.DataFrame()
-
-        row_status: dict[int, set[str]] = {}
-        for comment in result.comments:
-            row_status.setdefault(comment.row_index, set()).add("셀 변경/추가")
-        if not result.diff_frame.empty:
-            for _, diff_row in result.diff_frame.iterrows():
-                cell_ref = str(diff_row.get("후 파일 셀", ""))
-                row_number = "".join(ch for ch in cell_ref if ch.isdigit())
-                if row_number:
-                    row_status.setdefault(int(row_number) - 2, set()).add(str(diff_row.get("상태", "")))
-        if not row_status:
-            return pd.DataFrame()
-
-        rows = []
-        for index in sorted(row_status):
-            if 0 <= index < len(result.after_frame):
-                row = {"차이 유형": ", ".join(sorted(row_status[index])), "후 파일 행": index + 2}
-                row.update(result.after_frame.loc[index].to_dict())
-                rows.append(row)
-        return pd.DataFrame(rows)
-
-    def _missing_rows_frame(self, result: WorkbookDiffResult) -> pd.DataFrame:
-        if result.before_frame.empty or result.row_frame.empty:
-            return pd.DataFrame()
-        missing = result.row_frame[result.row_frame["상태"] == "후 파일에 행 없음"]
-        if missing.empty:
-            return pd.DataFrame()
-
-        rows = []
-        for _, missing_row in missing.iterrows():
-            before_row_number = missing_row.get("전 파일 행", "")
-            try:
-                before_index = int(before_row_number) - 2
-            except (TypeError, ValueError):
-                continue
-            if 0 <= before_index < len(result.before_frame):
-                row = {
-                    "차이 유형": "후 파일에 행 없음",
-                    "비교 기준": missing_row.get("비교 기준", ""),
-                    "전 파일 행": before_row_number,
-                }
-                row.update(result.before_frame.loc[before_index].to_dict())
-                rows.append(row)
-        return pd.DataFrame(rows)
-
     def _apply_comments(self, workbook, result: WorkbookDiffResult) -> None:
         if "후파일_메모" not in workbook.sheetnames:
             return
@@ -801,38 +973,30 @@ class WorkbookDiffReportWriter:
         sheet = workbook["후파일_메모"]
         data_column_count = sheet.max_column
         remaining_marks = self._initial_mark_budget(sheet)
+        after_index_by_row = {row: index for index, row in enumerate(result.after_rows)}
 
         for _, row_diff in result.row_frame.iterrows():
-            if remaining_marks == 0:
-                return
             status = str(row_diff.get("상태", ""))
             if status != "전 파일에 없던 행":
                 continue
-            try:
-                row_number = int(row_diff.get("후 파일 행", ""))
-            except (TypeError, ValueError):
-                continue
-            if row_number >= 2:
-                self._mark_row(
-                    sheet,
-                    row_number,
-                    data_column_count,
-                    self.ADDED_ROW_FILL,
-                    "전 파일에 없던 행입니다. 후 파일에서 새로 추가된 행인지 확인하세요.",
-                )
-                remaining_marks = self._decrement_mark_budget(remaining_marks, data_column_count)
+            self._mark_row(
+                sheet,
+                after_index_by_row[row_diff["후 파일 행"]] + 2,
+                1 if remaining_marks == 0 else data_column_count,  # 표시할 칸이 너무 많으면 첫 칸만 칠한다.
+                self.ADDED_ROW_FILL,
+                "전 파일에 없던 행입니다. 후 파일에서 새로 추가된 행인지 확인하세요.",
+            )
+            remaining_marks = self._decrement_mark_budget(remaining_marks, data_column_count)
 
         appended_row_number = len(result.after_frame) + 2
         for _, row_diff in result.row_frame.iterrows():
-            if remaining_marks == 0:
-                return
             status = str(row_diff.get("상태", ""))
             if status != "후 파일에 행 없음":
                 continue
             self._mark_row(
                 sheet,
                 appended_row_number,
-                data_column_count,
+                1 if remaining_marks == 0 else data_column_count,
                 self.MISSING_ROW_FILL,
                 "후 파일에서 사라진 행입니다. 전 파일에는 있었지만 후 파일에는 없습니다.",
                 strikethrough=True,
@@ -896,13 +1060,18 @@ def write_batch_diffs(
     replace_column_mapping: bool = False,
     key_columns: tuple[str, ...] | None = None,
     progress_callback: ProgressCallback | None = None,
+    notices: list[str] | None = None,
 ) -> list[Path]:
-    """Write one diff workbook per explicit file pair without replacing existing files."""
+    """Write one diff workbook per explicit file pair without replacing existing files.
+
+    notices를 주면 비교하지 않은 시트가 있는 쌍을 알리는 말을 넣는다.
+    """
     if not pairs:
         raise ValueError("검증할 파일 쌍이 없습니다.")
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
     outputs: list[Path] = []
+    failed: list[str] = []
     count = len(pairs)
     for index, (before_file, after_file) in enumerate(pairs):
         before_path = Path(before_file)
@@ -913,16 +1082,23 @@ def write_batch_diffs(
                 progress_callback(int((index + percent / 100) / count * 100), f"{index + 1}/{count} {message}")
 
         pair_progress(0, f"{before_path.name} / {after_path.name} 시작")
-        result = WorkbookDiffEngine().compare_files(
-            before_path,
-            after_path,
-            column_mapping_override=column_mapping_override,
-            replace_column_mapping=replace_column_mapping,
-            key_columns=key_columns,
-            progress_callback=pair_progress,
-        )
-        if result.summary.get("comparison_warning"):
-            raise ValueError(f"{before_path.name} / {after_path.name}: 고유한 비교 기준열이 없습니다.")
+        try:
+            result = WorkbookDiffEngine().compare_files(
+                before_path,
+                after_path,
+                column_mapping_override=column_mapping_override,
+                replace_column_mapping=replace_column_mapping,
+                key_columns=key_columns,
+                progress_callback=pair_progress,
+            )
+            if result.summary.get("comparison_warning"):
+                raise ValueError("고유한 비교 기준열이 없습니다. 기준열을 직접 선택하세요.")
+        except (OSError, ValueError) as exc:
+            # 한 쌍이 안 되어도 나머지는 비교하고, 하지 못한 쌍을 함께 알린다.
+            failed.append(f"- {before_path.name} / {after_path.name}: {exc}")
+            continue
+        if notices is not None and result.summary.get("sheet_notice"):
+            notices.append(f"- {before_path.name} / {after_path.name}: {result.summary['sheet_notice']}")
         stem = f"{index + 1:02d}_{before_path.stem}_대_{after_path.stem}_검증"
         output = destination / f"{stem}.xlsx"
         suffix = 2
@@ -933,4 +1109,9 @@ def write_batch_diffs(
         WorkbookDiffReportWriter().write_xlsx(result, output)
         outputs.append(output)
         pair_progress(100, f"{output.name} 완료")
+    if failed and (not outputs or notices is None):
+        done = f"\n나머지 {len(outputs)}쌍의 결과는 저장했습니다: {destination}" if outputs else ""
+        raise ValueError("비교하지 못한 파일 쌍이 있습니다.\n" + "\n".join(failed) + done)
+    if failed:
+        notices[:0] = [f"비교하지 못한 파일 쌍이 {len(failed)}개 있습니다. 아래 이유를 고친 뒤 그 쌍만 다시 비교하세요.\n" + "\n".join(failed)]
     return outputs

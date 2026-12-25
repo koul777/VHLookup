@@ -9,6 +9,7 @@ import pandas as pd
 
 from vhlookup_core.models import JobResult
 from vhlookup_core.normalization import normalize_header, normalize_key_value
+from vhlookup_core.sheet import left_out_issues
 
 
 ORDER_VALUE_SEPARATOR_RE = re.compile(r"[\n\r,;\t]+")
@@ -150,15 +151,17 @@ class OrganizationOrderSorter:
 
         mapping_records = [
             {
-                "role": "organization_order_sort",
-                "file_name": source_name,
-                "sheet_name": sheet_name,
-                "source_column": column,
-                "decision": "사용자가 입력한 값 순서대로 행을 안정 정렬했습니다.",
-                "review_note": self._review_note(order_map, unmatched_values, missing_order_values),
+                "역할": "순서 정렬",
+                "파일명": source_name,
+                "시트명": sheet_name,
+                "원본 컬럼": column,
+                "추천 방식": "입력한 값 순서대로 행을 정렬했습니다. 같은 값끼리는 원래 순서를 지킵니다.",
+                "검토 메모": self._review_note(order_map, unmatched_values, missing_order_values),
             }
         ]
-        return JobResult(result_frame=sorted_frame, summary=summary, mapping_records=mapping_records)
+        return JobResult(
+            result_frame=sorted_frame, issues=left_out_issues(metadata or {}), summary=summary, mapping_records=mapping_records
+        )
 
     def sort_file(
         self,

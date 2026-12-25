@@ -8,6 +8,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from vhlookup_core.excel_comments import make_comment
+from vhlookup_core.excel_output import workbook_writer, write_frame
 from vhlookup_core.models import JobResult
 from vhlookup_core.privacy import PrivacyScanner
 
@@ -35,19 +36,28 @@ SEVERITY_LABELS = {
 ISSUE_LABELS = {
     "auto_detection_warning": "자동탐지 확인",
     "auto_inference_warning": "자동추천 확인",
+    "auto_key_warning": "기준열 확인",
     "file_processing_failed": "파일 처리 실패",
+    "sheet_left_out": "넣지 않은 시트",
+    "total_rows_included": "합계 줄 포함",
     "format_mismatch": "형식 불일치",
-    "match_failed": "기준표에 없음",
-    "missing_required_key": "필수 키 누락",
-    "reference_duplicate_key": "기준표 중복",
-    "reference_duplicate_key_blocked": "중복 키 병합 중단",
-    "target_duplicate_key": "대상표 중복",
+    "match_failed": "짝이 없음",
+    "key_separator_differs": "표기만 다른 기준값",
+    "leading_zero_matched": "앞자리 0이 다른 기준값",
+    "shared_value_differs": "두 파일의 값이 다름",
+    "repeated_key": "기준값이 겹치는 행",
+    "missing_required_key": "기준값이 빈 행",
+    "reference_duplicate_key": "붙일 자료 중복",
+    "reference_duplicate_key_blocked": "중복이라 붙이지 않음",
+    "target_duplicate_key": "기준값 중복",
     "reference_missing_required_key": "기준표 키 누락",
     "target_missing_required_key": "대상표 키 누락",
     "missing_in_target": "대상표에 없음",
     "missing_in_reference": "기준표에 없음",
     "column_present_in_other_file": "다른 파일에만 있는 열",
     "reference_only_unmatched": "한쪽 파일에만 있는 행",
+    "reference_blank_key": "기준값이 빈 행",
+    "reference_duplicate_added": "중복 기준값 행 추가",
     "required_column_missing": "필수 컬럼 누락",
     "required_value_missing": "필수값 누락",
     "numeric_value_invalid": "숫자 오류",
@@ -58,19 +68,28 @@ ISSUE_LABELS = {
 ISSUE_ACTIONS = {
     "auto_detection_warning": "헤더 행과 컬럼 매칭이 맞는지 미리보기에서 확인하세요.",
     "auto_inference_warning": "자동 추천된 키 컬럼과 가져올 컬럼이 맞는지 미리보기에서 확인하세요.",
+    "auto_key_warning": "행을 맞춘 기준열이 맞는지 확인하고, 다르면 '기준열'에서 직접 고르세요.",
     "file_processing_failed": "암호, 손상, 지원하지 않는 파일 형식인지 확인한 뒤 다시 처리하세요.",
+    "sheet_left_out": "다른 시트도 합쳐야 하는지 확인하세요.",
+    "total_rows_included": "합친 표에서 합계를 낼 때는 이 줄을 빼세요. '피벗 요약표 만들기'는 합계 줄을 빼고 계산합니다.",
     "format_mismatch": "사번, 날짜, 금액처럼 앞자리 0이나 표시 형식이 다른 컬럼을 같은 형식으로 맞추세요.",
     "match_failed": "붙일 파일에 해당 행이 없으면 빈 셀로 남는 것이 정상입니다. 기준값이 맞는지 확인하세요.",
-    "missing_required_key": "키 컬럼의 빈 값을 채운 뒤 다시 실행하세요.",
-    "reference_duplicate_key": "기준표에서 같은 키가 여러 건인 행을 먼저 정리하세요.",
-    "reference_duplicate_key_blocked": "중복 키는 잘못 붙을 수 있어 자동 병합하지 않았습니다.",
-    "target_duplicate_key": "대상표의 중복 행이 정상인지 확인하세요.",
+    "key_separator_differs": "같은 대상이면 원본의 기준값을 똑같이 적은 뒤 다시 합치세요.",
+    "leading_zero_matched": "같은 대상이 맞는지 확인하세요. 엑셀에서 숫자로 저장하면 앞자리 0이 사라집니다.",
+    "shared_value_differs": "어느 값이 맞는지 원본에서 확인하세요.",
+    "repeated_key": "같은 대상이 두 번 들어간 것인지 확인하세요. 달마다 낸 자료라면 정상입니다.",
+    "missing_required_key": "원본에서 기준값을 채운 뒤 다시 실행하세요.",
+    "reference_duplicate_key": "붙일 자료에서 기준값이 같은 행을 정리한 뒤 다시 실행하세요.",
+    "reference_duplicate_key_blocked": "어느 값이 맞는지 정할 수 없어 비워 두었습니다. 붙일 자료의 중복을 정리하세요.",
+    "target_duplicate_key": "같은 기준값이 여러 행인 것이 정상인지 확인하세요.",
     "reference_missing_required_key": "기준표 키 컬럼의 빈 값을 채우세요.",
     "target_missing_required_key": "대상표 키 컬럼의 빈 값을 채우세요.",
     "missing_in_target": "제출 누락, 교육 미이수, 지급대상 제외 여부를 확인하세요.",
     "missing_in_reference": "기준명단 누락 또는 잘못 제출된 대상인지 확인하세요.",
     "column_present_in_other_file": "이 열이 없는 파일의 행은 빈칸이 정상입니다. 필요한 값인지 확인하세요.",
     "reference_only_unmatched": "한쪽 파일에만 있는 행입니다. 누락인지, 추가 대상인지 확인하세요.",
+    "reference_blank_key": "원본에서 기준값을 채운 뒤 다시 합치세요.",
+    "reference_duplicate_added": "맞는 행의 값을 위쪽 대상 행으로 옮기거나, 원본의 중복을 정리한 뒤 다시 합치세요.",
     "required_column_missing": "제출 양식에 필수 컬럼이 있는지 확인하세요.",
     "required_value_missing": "해당 행의 빈 필수값을 채운 뒤 다시 수합하세요.",
     "numeric_value_invalid": "금액/수량에는 숫자만 남기고 단위나 설명은 비고로 옮기세요.",
@@ -83,6 +102,7 @@ SUMMARY_LABELS = {
     "file_count": "처리 파일 수",
     "successful_file_count": "성공 파일 수",
     "row_count": "결과 행 수",
+    "column_count": "결과 열 수",
     "issue_count": "확인 필요 건수",
     "validation_issue_count": "값 검증 오류 건수",
     "mapped_column_count": "자동 매칭 컬럼 수",
@@ -94,8 +114,26 @@ SUMMARY_LABELS = {
     "auto_value_columns": "자동 선택 가져올 컬럼",
     "missing_in_target_rows": "대상표에 없는 건수",
     "missing_in_reference_rows": "기준표에 없는 건수",
+    "blank_key_rows": "기준값이 빈 행 수",
     "reference_only_rows": "한쪽 파일에만 있는 행 수",
+    "sort_column": "정렬 기준 열",
+    "specified_order_count": "입력한 순서 값 수",
+    "unmatched_value_count": "순서에 없는 값 수",
+    "missing_order_value_count": "자료에 없는 순서 값 수",
+    "unmatched_values": "순서에 없는 값",
+    "missing_order_values": "자료에 없는 순서 값",
+    "source_file": "원본 파일",
+    "source_sheet": "원본 시트",
 }
+
+
+def _rows_text(rows: list[int]) -> int | str:
+    """엑셀 행 번호를 적는다. 하나면 숫자로 두어 정렬과 필터가 되게 한다."""
+    if len(rows) < 2:
+        return rows[0] if rows else ""
+    if rows[-1] - rows[0] == len(rows) - 1:
+        return f"{rows[0]}~{rows[-1]}"
+    return ", ".join(map(str, rows[:5])) + (f" 외 {len(rows) - 5}행" if len(rows) > 5 else "")
 
 
 class ReportWriter:
@@ -108,15 +146,12 @@ class ReportWriter:
         include_privacy_scan: bool = True,
     ) -> Path:
         output_path = Path(path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-            result.result_frame.to_excel(writer, sheet_name=SHEET_RESULT, index=False)
+        with workbook_writer(output_path) as writer:
+            write_frame(writer, result.result_frame, SHEET_RESULT)
             privacy_records = result.privacy_records or (
                 PrivacyScanner().scan_frame(result.result_frame) if include_privacy_scan else []
             )
-            self._review_frame(result, privacy_records, include_sensitive_details).to_excel(
-                writer, sheet_name=SHEET_REVIEW, index=False
-            )
+            write_frame(writer, self._review_frame(result, privacy_records, include_sensitive_details), SHEET_REVIEW)
             self._style_workbook(writer.book)
             if mark_result_cells:
                 cell_count = len(result.result_frame) * max(len(result.result_frame.columns), 1)
@@ -133,7 +168,35 @@ class ReportWriter:
         include_sensitive_details: bool,
     ) -> pd.DataFrame:
         rows: list[dict[str, object]] = []
-        columns = ["구분", "파일명", "시트명", "기준/컬럼", "판단 내용", "확인할 점"]
+        columns = ["구분", "파일명", "시트명", "원본 행", "결과 행", "기준/컬럼", "판단 내용", "확인할 점"]
+
+        # 담당자가 손볼 것을 맨 위에 둔다. 정상으로 맞춘 열이 앞을 채우면 빠진 파일을 놓친다.
+        for issue in sorted(result.issues, key=lambda item: ("error", "warning", "info").index(item.severity)):
+            row = {
+                "구분": ISSUE_LABELS.get(issue.issue_type, issue.issue_type),
+                "파일명": issue.file_name or "",
+                "시트명": issue.sheet_name or "",
+                "원본 행": issue.row_number if issue.file_name and issue.row_number else "",
+                "결과 행": _rows_text([index + 2 for index in self._matching_result_indices(result.result_frame, issue)]),
+                "기준/컬럼": self._issue_column_text(issue) or "",
+                "판단 내용": issue.message,
+                "확인할 점": ISSUE_ACTIONS.get(issue.issue_type, "원본 자료와 매핑 설정을 확인하세요."),
+            }
+            if include_sensitive_details:
+                row["상세"] = json.dumps(issue.details, ensure_ascii=False, sort_keys=True)
+            rows.append(row)
+
+        for record in privacy_records:
+            rows.append(
+                {
+                    "구분": "개인정보 의심",
+                    "파일명": "",
+                    "시트명": "",
+                    "기준/컬럼": record.get("컬럼명", ""),
+                    "판단 내용": f"{record.get('점검 유형', '')} {record.get('감지 건수', '')}건",
+                    "확인할 점": record.get("조치 안내", "공유 전에 필요 여부를 확인하세요."),
+                }
+            )
 
         for record in result.mapping_records:
             basis_parts = [
@@ -164,31 +227,6 @@ class ReportWriter:
                         "확인할 점": f"신뢰도 {result.mapping.confidence_by_target.get(target, '')}",
                     }
                 )
-
-        for issue in result.issues:
-            row = {
-                "구분": ISSUE_LABELS.get(issue.issue_type, issue.issue_type),
-                "파일명": issue.file_name or "",
-                "시트명": issue.sheet_name or "",
-                "기준/컬럼": self._issue_column_text(issue) or "",
-                "판단 내용": issue.message,
-                "확인할 점": ISSUE_ACTIONS.get(issue.issue_type, "원본 자료와 매핑 설정을 확인하세요."),
-            }
-            if include_sensitive_details:
-                row["상세"] = json.dumps(issue.details, ensure_ascii=False, sort_keys=True)
-            rows.append(row)
-
-        for record in privacy_records:
-            rows.append(
-                {
-                    "구분": "개인정보 의심",
-                    "파일명": "",
-                    "시트명": "",
-                    "기준/컬럼": record.get("컬럼명", ""),
-                    "판단 내용": f"{record.get('점검 유형', '')} {record.get('감지 건수', '')}건",
-                    "확인할 점": record.get("조치 안내", "공유 전에 필요 여부를 확인하세요."),
-                }
-            )
 
         for key, value in result.summary.items():
             rows.append(
@@ -398,6 +436,8 @@ class ReportWriter:
         for issue in result.issues:
             if remaining_marks == 0:
                 return
+            if not issue.details.get("mark_cells", True):
+                continue
             indices = self._matching_result_indices(result.result_frame, issue)
             columns_to_mark = self._issue_columns_to_mark(issue)
             message = (

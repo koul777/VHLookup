@@ -45,6 +45,11 @@ class HorizontalTableEngine:
         missing_values = [column for column in value_columns if column not in frame.columns]
         if missing_values:
             raise KeyError(f"Missing value columns: {missing_values}")
+        # 원본에 '값'이나 '열 기준'이라는 열이 있으면 새 열의 이름을 바꿔 원래 값을 지킨다.
+        while variable_name in id_columns:
+            variable_name += "(변환)"
+        while value_name in id_columns:
+            value_name += "(변환)"
         return frame.melt(
             id_vars=list(id_columns),
             value_vars=list(value_columns),

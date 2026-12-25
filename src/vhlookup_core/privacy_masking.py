@@ -11,10 +11,24 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from vhlookup_core.excel_comments import make_comment
-from vhlookup_core.header import HeaderDetector
+from vhlookup_core.excel_output import workbook_writer, write_frame
+from vhlookup_core.header import NO_TITLE_WARNING, HeaderDetector
 from vhlookup_core.loader import ExcelLoader
 from vhlookup_core.normalization import display_value, is_blank, normalize_header
-from vhlookup_core.sheet import SheetDetector
+from vhlookup_core.privacy import (
+    BIRTHDATE_KEYWORDS,
+    BIRTHDATE_SUFFIX,
+    BIRTHDATE_VALUE_PATTERN,
+    EMAIL_RE,
+    LICENSE_HEADERS,
+    PHONE_HEADERS,
+    PHONE_RE,
+    PHONE_SHORT_HEADERS,
+    RRN_RE,
+    header_has,
+    is_person_column,
+)
+from vhlookup_core.sheet import SheetDetector, left_out_message
 
 
 SHEET_MASKED = "마스킹결과"
@@ -26,37 +40,28 @@ LARGE_MASKED_MARK_CELL_LIMIT = 20_000
 ProgressCallback = Callable[[int, str], None]
 
 NAME_HEADERS = ("성명", "이름", "직원명", "담당자", "담당자명", "대상자명", "신청자명", "예금주")
-PHONE_HEADERS = ("연락처", "전화번호", "휴대폰", "핸드폰", "내선번호", "phone", "mobile")
 EMAIL_HEADERS = ("이메일", "메일", "email", "e-mail")
 RRN_HEADERS = ("주민등록", "주민번호", "외국인등록", "외국인번호", "고유식별", "rrn")
-ACCOUNT_HEADERS = ("계좌", "계좌번호", "account")
-ADDRESS_HEADERS = ("주소", "거주지", "소재지", "address")
-ID_HEADERS = ("사번", "직원번호", "학번", "회원번호", "employeeid", "employee_id")
+PASSPORT_HEADERS = ("여권", "passport")
+ACCOUNT_HEADERS = ("계좌", "계좌번호", "통장번호", "카드번호", "account")
+ADDRESS_HEADERS = ("주소", "거주지", "소재지", "본적", "등록기준지", "address")
+ID_HEADERS = ("사번", "직원번호", "사원번호", "인사번호", "공무원번호", "학번", "회원번호", "차량번호", "직원id", "로그인id", "employeeid", "employee_id")
 GENDER_HEADERS = ("성별", "남녀", "gender", "sex")
 AGE_HEADERS = ("나이", "연령", "만나이", "age")
-BIRTHDATE_HEADERS = ("생년월일", "생년", "생일", "출생일", "출생연월일", "birth", "birthday", "dateofbirth", "dob")
+BIRTHDATE_HEADERS = ("생년월일", "생년", "생일", "출생일", "출생연", "출생년", "birth", "birthday", "dateofbirth", "dob")
 
-RRN_RE = re.compile(r"(?<!\d)(\d{6})-?([1-8])(\d{6})(?!\d)")
-PHONE_RE = re.compile(r"(?<!\d)(0\d{1,2})-?(\d{3,4})-?(\d{4})(?!\d)")
-EMAIL_RE = re.compile(r"([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)")
-BIRTHDATE_KEYWORDS = r"(?:생년월일|생년|생일|출생일|출생연월일|birth\s*date|birthday|date\s*of\s*birth|dob)"
-BIRTHDATE_VALUE_PATTERN = (
-    r"(?:\d{4}[./-]\d{1,2}[./-]\d{1,2}"
-    r"|\d{2}[./-]\d{1,2}[./-]\d{1,2}"
-    r"|\d{2,4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일"
-    r"|\d{8}"
-    r"|\d{6})"
-)
 BIRTHDATE_PREFIX_CONTEXT_RE = re.compile(
     rf"({BIRTHDATE_KEYWORDS}\s*[:：]?\s*)({BIRTHDATE_VALUE_PATTERN})",
     re.IGNORECASE,
 )
 BIRTHDATE_SUFFIX_CONTEXT_RE = re.compile(
-    rf"({BIRTHDATE_VALUE_PATTERN})\s*(생|출생)",
+    rf"({BIRTHDATE_VALUE_PATTERN})\s*({BIRTHDATE_SUFFIX})",
     re.IGNORECASE,
 )
-MASK_DETECTION_SAMPLE_ROWS = 200
 USER_SELECTED_TYPE = "사용자 지정"
+TITLE_ADVICE = (
+    "제목 줄이 없는 파일이면 이름이 가려지지 않으니, 원본 첫 줄에 '성명', '연락처' 같은 제목을 넣고 다시 실행하세요."
+)
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,8 @@ class PrivacyMaskingEngine:
         self._emit_progress(progress_callback, 18, "개인정보 패턴 찾는 중")
         result = self.mask_frame(table, selected_columns=selected_columns, progress_callback=progress_callback)
         result.summary.update(metadata)
+        if metadata["no_title_row"] and not result.summary["title_notice"]:
+            result.summary["title_notice"] = f"제목 줄이 보이지 않아 표의 첫 줄을 제목으로 보았습니다. {TITLE_ADVICE}"
         return result
 
     def load_table(self, path: str | Path, max_rows: int | None = None) -> tuple[pd.DataFrame, dict[str, Any]]:
@@ -95,10 +102,13 @@ class PrivacyMaskingEngine:
 
     def detect_maskable_columns(self, frame: pd.DataFrame) -> dict[str, list[str]]:
         detected: dict[str, list[str]] = {}
-        sample = frame.head(MASK_DETECTION_SAMPLE_ROWS)
         for column in frame.columns:
             types = self._types_for_column(str(column))
-            types.update(self._types_from_values(sample[column]))
+            # 뒤쪽 한 칸에만 있어도 빠뜨리지 않도록 끝까지 본다.
+            values = frame[column].drop_duplicates()
+            types.update(self._types_from_values(values))
+            if is_person_column(column, values):
+                types.add("이름")
             if types:
                 detected[str(column)] = sorted(types)
         return detected
@@ -176,6 +186,9 @@ class PrivacyMaskingEngine:
             if not record_frame.empty
             else pd.DataFrame(columns=["행 번호", "컬럼명", "마스킹 유형", "처리 내용"])
         )
+        titles = {str(column): self._mask_title(str(column)) for column in frame.columns}
+        masked.columns = [titles[str(column)] for column in masked.columns]
+        public_records["컬럼명"] = public_records["컬럼명"].map(titles)
         summary = {
             "workflow": "개인정보 마스킹",
             "row_count": len(masked),
@@ -184,8 +197,11 @@ class PrivacyMaskingEngine:
             if not record_frame.empty
             else 0,
             "masking_record_count": len(record_frame),
-            "masked_columns": ", ".join(target_columns),
-            "auto_detected_columns": ", ".join(detected.keys()),
+            "masked_columns": ", ".join(titles[column] for column in target_columns),
+            "auto_detected_columns": ", ".join(titles[column] for column in detected),
+            "title_notice": f"제목 줄에 전화번호 같은 개인정보가 있어 가렸습니다. {TITLE_ADVICE}"
+            if any(title != name for name, title in titles.items())
+            else "",
         }
         result = PrivacyMaskingResult(masked_frame=masked, records=public_records, summary=summary)
         object.__setattr__(result, "_internal_records", record_frame)
@@ -197,14 +213,16 @@ class PrivacyMaskingEngine:
         output_path: str | Path,
         selected_columns: list[str] | None = None,
         progress_callback: ProgressCallback | None = None,
+        notices: list[str] | None = None,
     ) -> Path:
         result = self.mask_file(path, selected_columns=selected_columns, progress_callback=progress_callback)
+        if notices is not None:
+            notices.extend(str(result.summary[name]) for name in ("left_out_message", "title_notice") if result.summary[name])
         output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
         self._emit_progress(progress_callback, 82, "마스킹 결과 엑셀 저장 중")
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            result.masked_frame.to_excel(writer, sheet_name=SHEET_MASKED, index=False)
-            result.records.to_excel(writer, sheet_name=SHEET_RECORDS, index=False)
+        with workbook_writer(output, (path,)) as writer:
+            write_frame(writer, result.masked_frame, SHEET_MASKED)
+            write_frame(writer, result.records, SHEET_RECORDS)
             self._style_workbook(writer.book)
             self._mark_masked_cells(writer.book, result)
         self._emit_progress(progress_callback, 100, "완료")
@@ -225,30 +243,35 @@ class PrivacyMaskingEngine:
             "sheet_name": sheet.name,
             "header_row_number": detection.header_row_number,
             "data_start_row_number": detection.data_start_row_number,
+            "left_out_message": left_out_message(sheet),
+            "no_title_row": NO_TITLE_WARNING in detection.warnings,
         }
 
     def _types_for_column(self, column: str) -> set[str]:
-        normalized = normalize_header(column)
         types: set[str] = set()
-        if self._matches(normalized, NAME_HEADERS):
+        if header_has(column, NAME_HEADERS):
             types.add("이름")
-        if self._matches(normalized, PHONE_HEADERS):
+        if header_has(column, PHONE_HEADERS) or normalize_header(column) in PHONE_SHORT_HEADERS:
             types.add("연락처")
-        if self._matches(normalized, EMAIL_HEADERS):
+        if header_has(column, EMAIL_HEADERS):
             types.add("이메일")
-        if self._matches(normalized, RRN_HEADERS):
+        if header_has(column, RRN_HEADERS):
             types.add("주민등록번호")
-        if self._matches(normalized, ACCOUNT_HEADERS):
+        if header_has(column, PASSPORT_HEADERS):
+            types.add("여권번호")
+        if header_has(column, LICENSE_HEADERS):
+            types.add("운전면허번호")
+        if header_has(column, ACCOUNT_HEADERS):
             types.add("계좌번호")
-        if self._matches(normalized, ADDRESS_HEADERS):
+        if header_has(column, ADDRESS_HEADERS):
             types.add("주소")
-        if self._matches(normalized, ID_HEADERS):
+        if header_has(column, ID_HEADERS):
             types.add("식별번호")
-        if self._matches(normalized, GENDER_HEADERS):
+        if header_has(column, GENDER_HEADERS):
             types.add("성별")
-        if self._matches(normalized, AGE_HEADERS):
+        if header_has(column, AGE_HEADERS):
             types.add("나이")
-        if self._matches(normalized, BIRTHDATE_HEADERS):
+        if header_has(column, BIRTHDATE_HEADERS):
             types.add("생년월일")
         return types
 
@@ -300,8 +323,12 @@ class PrivacyMaskingEngine:
                     max_length = max(max_length, min(len(value), 42))
                 sheet.column_dimensions[column_letter].width = max(10, min(max_length + 2, 44))
 
-    def _matches(self, normalized: str, headers: tuple[str, ...]) -> bool:
-        return any(keyword and normalize_header(keyword) in normalized for keyword in headers)
+    def _mask_title(self, title: str) -> str:
+        """제목 줄이 없는 명단은 첫 사람의 자료가 열 이름이 된다. 번호와 전자우편은 열 이름에서도 가린다."""
+        for pattern in (RRN_RE, PHONE_RE, EMAIL_RE):
+            title = pattern.sub(lambda found: "*" * len(found.group()), title)
+        title = BIRTHDATE_PREFIX_CONTEXT_RE.sub(lambda found: found.group(1) + "*" * len(found.group(2)), title)
+        return BIRTHDATE_SUFFIX_CONTEXT_RE.sub(lambda found: "*" * len(found.group(1)) + found.group(2), title)
 
     def _action_text(self, masking_type: str) -> str:
         if masking_type == USER_SELECTED_TYPE:

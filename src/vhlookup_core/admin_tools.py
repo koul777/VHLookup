@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from numbers import Real
 from pathlib import Path
 from typing import Any
@@ -12,11 +12,12 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from vhlookup_core.excel_comments import make_comment
+from vhlookup_core.excel_output import workbook_writer, write_frame
 from vhlookup_core.header import HeaderDetector
 from vhlookup_core.loader import ExcelLoader
 from vhlookup_core.models import JobResult
-from vhlookup_core.normalization import is_blank, normalize_header
-from vhlookup_core.sheet import SheetDetector
+from vhlookup_core.normalization import display_value, is_blank, normalize_header, read_number, total_row_mask
+from vhlookup_core.sheet import SheetDetector, data_sheets, left_out_issues, left_out_message
 
 
 SPLIT_COLUMN_HINTS = (
@@ -139,8 +140,13 @@ AGGREGATION_FUNCTIONS = {
     "최대": "max",
     "최소": "min",
 }
+# 요약표 마지막 줄의 이름. 평균표의 마지막 줄은 합계가 아니라 전체 평균이다.
+PIVOT_TOTAL_LABELS = {"평균": "전체 평균", "최대": "전체 최대", "최소": "전체 최소"}
+# 행과 열의 모든 짝에 칸을 만들므로, 신청번호처럼 값이 저마다 다른 열을 둘 고르면 메모리가 바닥난다.
+MAX_PIVOT_CELLS = 1_000_000
 
 COUNT_HELPER_COLUMN = "__vhlookup_row_count__"
+VALUE_HELPER_COLUMN = "__vhlookup_value__"
 COUNT_DISPLAY_COLUMN = "건수"
 PIVOT_DECIMAL_PLACES = 2
 PIVOT_INTEGER_FORMAT = "#,##0"
@@ -155,6 +161,7 @@ class SplitWorkbookResult:
     split_column: str
     sheet_count: int
     row_count: int
+    left_out_message: str = ""
 
 
 @dataclass(frozen=True)
@@ -164,6 +171,7 @@ class SheetMergeResult:
     skipped_sheet_names: tuple[str, ...]
     source_sheet_column: str
     row_count: int
+    total_row_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -174,6 +182,7 @@ class PivotSummaryResult:
     guide_frame: pd.DataFrame
     invalid_rows: pd.DataFrame
     summary: dict[str, Any]
+    total_rows: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 @dataclass(frozen=True)
@@ -185,6 +194,7 @@ class PivotWorkbookResult:
     aggregation: str
     row_count: int
     invalid_value_count: int
+    total_row_count: int = 0
 
 
 class AdminWorkbookTools:
@@ -207,7 +217,8 @@ class AdminWorkbookTools:
             "file_name": Path(path).name,
             "sheet_name": sheet.name,
             "header_row_number": detection.header_row_number,
-            "data_start_row_number": detection.data_start_row_number,
+            "source_rows": self.header_detector.source_rows(sheet, detection),
+            "left_out_message": left_out_message(sheet),
             "header_confidence": detection.confidence,
             "warnings": detection.warnings,
         }
@@ -215,8 +226,7 @@ class AdminWorkbookTools:
 
     def list_sheet_names(self, path: str | Path) -> tuple[str, ...]:
         """Return workbook sheet names in their original order."""
-        source = self.loader.load(path, max_rows=1)
-        return tuple(sheet.name for sheet in source.sheets)
+        return tuple(sheet.name for sheet in data_sheets(self.loader.load(path, max_rows=1)))
 
     def prepare_merged_sheets(
         self,
@@ -228,7 +238,8 @@ class AdminWorkbookTools:
         """Stack selected sheets vertically, aligning columns by normalized header."""
         source = self.loader.load(path, max_rows=max_rows)
         available_names = tuple(sheet.name for sheet in source.sheets)
-        requested_names = tuple(dict.fromkeys(str(name) for name in sheet_names)) if sheet_names is not None else available_names
+        chosen_names = [sheet.name for sheet in data_sheets(source)] if sheet_names is None else sheet_names
+        requested_names = tuple(dict.fromkeys(str(name) for name in chosen_names))
         missing_names = [name for name in requested_names if name not in available_names]
         if missing_names:
             raise KeyError(f"시트를 찾지 못했습니다: {', '.join(missing_names)}")
@@ -284,6 +295,7 @@ class AdminWorkbookTools:
                     "header_confidence": detection.confidence,
                     "warnings": detection.warnings,
                     "included": True,
+                    "total_row_count": int(total_row_mask(cleaned).sum()),
                 }
             )
 
@@ -328,10 +340,9 @@ class AdminWorkbookTools:
             raise ValueError("합친 데이터가 엑셀 한 시트의 최대 행 수(1,048,575개)를 초과합니다.")
         self._emit_progress(progress_callback, 70, f"{metadata['sheet_count']}개 시트 합치는 중")
         output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            merged.to_excel(writer, sheet_name="합친결과", index=False)
-            self._sheet_merge_review_frame(metadata).to_excel(writer, sheet_name="확인사항", index=False)
+        with workbook_writer(output, (path,)) as writer:
+            write_frame(writer, merged, "합친결과")
+            write_frame(writer, self._sheet_merge_review_frame(metadata), "확인사항")
             self._emit_progress(progress_callback, 90, "결과 엑셀 서식 적용 중")
             self._style_workbook(writer.book)
         self._emit_progress(progress_callback, 100, "완료")
@@ -341,6 +352,7 @@ class AdminWorkbookTools:
             skipped_sheet_names=tuple(metadata["skipped_sheet_names"]),
             source_sheet_column=str(metadata["source_sheet_column"]),
             row_count=len(merged),
+            total_row_count=sum(detail.get("total_row_count", 0) for detail in metadata["sheet_details"]),
         )
 
     def clean_file(self, path: str | Path) -> JobResult:
@@ -353,7 +365,7 @@ class AdminWorkbookTools:
         duplicate_rows = int(cleaned.duplicated().sum()) if not cleaned.empty else 0
         blank_cells = int(cleaned.map(is_blank).sum().sum()) if not cleaned.empty else 0
 
-        original_row_numbers = [metadata["data_start_row_number"] + int(index) for index in cleaned.index]
+        original_row_numbers = [metadata["source_rows"][index] for index in cleaned.index]
         cleaned = cleaned.reset_index(drop=True)
         self._insert_tracking_columns(cleaned, metadata, original_row_numbers)
 
@@ -389,7 +401,7 @@ class AdminWorkbookTools:
                 "검토 메모": f"빈 행 {removed_rows}개, 빈 열 {removed_columns}개, 중복 행 {duplicate_rows}개",
             },
         ]
-        return JobResult(result_frame=cleaned, summary=summary, mapping_records=mapping_records)
+        return JobResult(result_frame=cleaned, issues=left_out_issues(metadata), summary=summary, mapping_records=mapping_records)
 
     def infer_split_column(self, frame: pd.DataFrame) -> str:
         candidates: list[tuple[int, float, str]] = []
@@ -430,39 +442,39 @@ class AdminWorkbookTools:
             raise KeyError(f"분류 기준 열을 찾지 못했습니다: {selected_column}")
 
         output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
         groups = list(cleaned.groupby(cleaned[selected_column].map(lambda value: "(빈값)" if is_blank(value) else str(value)), dropna=False))
         used_sheet_names = {"전체", "확인사항"}
         split_sheet_names: list[str] = []
         self._emit_progress(progress_callback, 45, f"{len(groups)}개 분류 시트 생성 중")
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        with workbook_writer(output, (path,)) as writer:
             group_count = max(len(groups), 1)
             for group_index, (value, group) in enumerate(groups, start=1):
                 sheet_name = self._unique_sheet_name(value, used_sheet_names)
-                group.to_excel(writer, sheet_name=sheet_name, index=False)
+                write_frame(writer, group, sheet_name)
                 split_sheet_names.append(sheet_name)
                 self._emit_progress(
                     progress_callback,
                     45 + int(group_index / group_count * 35),
                     f"{group_index}/{len(groups)} 분류 시트 저장 중",
                 )
-            cleaned.to_excel(writer, sheet_name="전체", index=False)
+            write_frame(writer, cleaned, "전체")
             guide = pd.DataFrame(
                 [
                     {"항목": "먼저 볼 내용", "내용": "앞쪽의 분류별 시트에서 나뉜 결과를 바로 확인하세요."},
                     {"항목": "원본 파일", "내용": metadata["file_name"]},
                     {"항목": "원본 시트", "내용": metadata["sheet_name"]},
+                    {"항목": "넣지 않은 시트", "내용": metadata["left_out_message"] or "없음"},
                     {"항목": "분류 기준 열", "내용": selected_column},
                     {"항목": "전체 행 수", "내용": len(cleaned)},
                     {"항목": "생성 시트 수", "내용": len(groups)},
                     {"항목": "주의", "내용": "원본 파일은 수정하지 않았습니다."},
                 ]
             )
-            guide.to_excel(writer, sheet_name="확인사항", index=False)
+            write_frame(writer, guide, "확인사항")
             self._emit_progress(progress_callback, 90, "결과 엑셀 서식 적용 중")
             self._style_workbook(writer.book)
         self._emit_progress(progress_callback, 100, "완료")
-        return SplitWorkbookResult(output, selected_column, len(groups), len(cleaned))
+        return SplitWorkbookResult(output, selected_column, len(groups), len(cleaned), metadata["left_out_message"])
 
     def prepare_pivot_source(
         self,
@@ -514,7 +526,9 @@ class AdminWorkbookTools:
         if selected_column and selected_column not in source.columns:
             raise KeyError(f"열 기준 열을 찾지 못했습니다: {selected_column}")
 
-        work = source.copy()
+        is_total = total_row_mask(source)  # 함께 더하면 합이 두 번 들어간다
+        total_rows = source.loc[is_total]
+        work = source.loc[~is_total].copy()
         invalid_rows = pd.DataFrame()
         if aggregation_label == "건수":
             work[COUNT_HELPER_COLUMN] = 1
@@ -529,16 +543,24 @@ class AdminWorkbookTools:
             blank_mask = work[selected_value].map(is_blank)
             invalid_mask = ~blank_mask & numeric_values.isna()
             if invalid_mask.any():
-                invalid_rows = source.loc[invalid_mask].copy()
-                invalid_rows.insert(0, "오류내용", f"{selected_value} 열을 숫자로 읽을 수 없습니다.")
+                invalid_rows = work.loc[invalid_mask].copy()
+                reasons = [self._number_error(selected_value, value) for value in invalid_rows[selected_value]]
+                invalid_rows.insert(0, "오류내용", reasons, allow_duplicates=True)
             work = work.loc[~invalid_mask].copy()
-            work[selected_value] = numeric_values.loc[~invalid_mask]
-            values_column = selected_value
+            # 행 기준이나 열 기준과 같은 열을 고르면 아래에서 글자로 바뀌므로 값은 따로 둔다.
+            values_column = VALUE_HELPER_COLUMN
+            work[values_column] = numeric_values.loc[~invalid_mask]
             output_value_column = f"{selected_value}_{aggregation_label}"
 
         work[row_column] = work[row_column].map(self._pivot_label)
         if selected_column:
             work[selected_column] = work[selected_column].map(self._pivot_label)
+            column_count = work[selected_column].nunique()
+            if column_count * work[row_column].nunique() > MAX_PIVOT_CELLS:
+                raise ValueError(
+                    f"열 기준 '{selected_column}'에 서로 다른 값이 {column_count:,}개라 표가 너무 커집니다. "
+                    "부서나 직급처럼 값의 종류가 적은 열을 선택하세요."
+                )
 
         pivot_frame = self._make_pivot_frame(
             work,
@@ -549,7 +571,8 @@ class AdminWorkbookTools:
             aggregation=aggregation_label,
         )
         pivot_frame = self._clean_pivot_display_numbers(pivot_frame, label_columns={row_column})
-        top_frame = self._make_top_frame(pivot_frame, row_column, selected_column, output_value_column)
+        total_label = PIVOT_TOTAL_LABELS.get(aggregation_label, "합계")
+        top_frame = self._make_top_frame(pivot_frame, row_column, selected_column, output_value_column, total_label)
         top_frame = self._clean_pivot_display_numbers(top_frame, label_columns={"순위", row_column})
         guide_frame = self._pivot_guide_frame(
             metadata=metadata,
@@ -559,6 +582,7 @@ class AdminWorkbookTools:
             aggregation=aggregation_label,
             source_rows=len(source),
             invalid_rows=len(invalid_rows),
+            total_rows=len(total_rows),
         )
         summary = {
             "workflow": "피벗 요약표 만들기",
@@ -572,7 +596,7 @@ class AdminWorkbookTools:
             "summary_row_count": len(pivot_frame),
             "invalid_value_count": len(invalid_rows),
         }
-        return PivotSummaryResult(source, pivot_frame, top_frame, guide_frame, invalid_rows, summary)
+        return PivotSummaryResult(source, pivot_frame, top_frame, guide_frame, invalid_rows, summary, total_rows)
 
     def write_pivot_workbook(
         self,
@@ -597,11 +621,10 @@ class AdminWorkbookTools:
             metadata=metadata,
         )
         output = Path(output_path)
-        output.parent.mkdir(parents=True, exist_ok=True)
         self._emit_progress(progress_callback, 80, "피벗 결과 엑셀 저장 중")
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            result.pivot_frame.to_excel(writer, sheet_name="피벗요약", index=False)
-            self._pivot_review_frame(result).to_excel(writer, sheet_name="확인사항", index=False)
+        with workbook_writer(output, (path,)) as writer:
+            write_frame(writer, result.pivot_frame, "피벗요약")
+            write_frame(writer, self._pivot_review_frame(result), "확인사항")
             self._style_workbook(writer.book)
             self._format_pivot_number_cells(writer.book, result)
             self._mark_pivot_summary(writer.book, result)
@@ -614,6 +637,7 @@ class AdminWorkbookTools:
             aggregation=str(result.summary["aggregation"]),
             row_count=int(result.summary["row_count"]),
             invalid_value_count=int(result.summary["invalid_value_count"]),
+            total_row_count=len(result.total_rows),
         )
 
     def _emit_progress(self, callback: ProgressCallback | None, percent: int, message: str) -> None:
@@ -624,6 +648,26 @@ class AdminWorkbookTools:
     def _pivot_review_frame(self, result: PivotSummaryResult) -> pd.DataFrame:
         rows: list[dict[str, object]] = []
         columns = ["구분", "기준/컬럼", "내용", "확인할 점"]
+
+        for _, total_row in result.total_rows.head(50).iterrows():
+            rows.append(
+                {
+                    "구분": "뺀 합계 행",
+                    "기준/컬럼": "",
+                    "내용": "; ".join(f"{column}={value}" for column, value in total_row.items() if not is_blank(value)),
+                    "확인할 점": "원본에 있던 합계 행입니다. 두 번 더해지지 않게 뺐으니 요약표의 합계와 맞는지 확인하세요.",
+                }
+            )
+
+        for _, invalid_row in result.invalid_rows.head(50).iterrows():
+            rows.append(
+                {
+                    "구분": "숫자 오류",
+                    "기준/컬럼": result.summary.get("value_column", ""),
+                    "내용": "; ".join(f"{column}={value}" for column, value in invalid_row.items()),
+                    "확인할 점": "이 행은 빼고 계산했습니다. 원본의 값을 고친 뒤 다시 만드세요.",
+                }
+            )
 
         for _, guide_row in result.guide_frame.iterrows():
             rows.append(
@@ -646,16 +690,6 @@ class AdminWorkbookTools:
                 }
             )
 
-        for _, invalid_row in result.invalid_rows.head(50).iterrows():
-            rows.append(
-                {
-                    "구분": "숫자 오류",
-                    "기준/컬럼": result.summary.get("value_column", ""),
-                    "내용": "; ".join(f"{column}={value}" for column, value in invalid_row.items()),
-                    "확인할 점": "숫자로 집계해야 하는 값인지 원본을 확인하세요.",
-                }
-            )
-
         for key, value in result.summary.items():
             rows.append(
                 {
@@ -669,6 +703,12 @@ class AdminWorkbookTools:
         if not rows:
             rows.append({"구분": "확인", "기준/컬럼": "", "내용": "추가 확인 항목이 없습니다.", "확인할 점": "첫 시트를 확인하세요."})
         return pd.DataFrame(rows, columns=columns)
+
+    def _number_error(self, column: str, value: object) -> str:
+        text = display_value(value)
+        # (100)은 음수로도, '그중 100'으로도 쓰여 짐작하지 않는다.
+        hint = " 음수면 -100처럼 적으세요." if re.fullmatch(r"\([\d,.]+\)|[▲▼]\s*[\d,.]+", text) else ""
+        return f"{column} 열의 '{text}' 값을 숫자로 읽을 수 없습니다.{hint}"
 
     def _clean_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
         cleaned = frame.copy()
@@ -716,7 +756,9 @@ class AdminWorkbookTools:
             },
         ]
         for detail in metadata.get("sheet_details", ()):
-            warnings = detail.get("warnings", ())
+            warnings = list(detail.get("warnings", ()))
+            if detail.get("total_row_count"):
+                warnings.append(f"합계 줄 {detail['total_row_count']}개가 들어 있습니다. 합친 표에서 다시 더할 때는 빼세요.")
             content = "; ".join(str(warning) for warning in warnings) if warnings else "정상 처리"
             rows.append(
                 {
@@ -739,13 +781,18 @@ class AdminWorkbookTools:
         return pd.DataFrame(rows, columns=["구분", "시트명", "행 수", "열 수", "내용"])
 
     def _unique_column_names(self, columns) -> list[str]:
+        bases = [str(column).strip() or "빈열" for column in columns]
+        taken = set(bases)
         used: dict[str, int] = {}
         names: list[str] = []
-        for column in columns:
-            base = str(column).strip() or "빈열"
-            count = used.get(base, 0) + 1
-            used[base] = count
-            names.append(base if count == 1 else f"{base}_{count}")
+        for base in bases:
+            used[base] = used.get(base, 0) + 1
+            name = base
+            if used[base] > 1:
+                while (name := f"{base}_{used[base]}") in taken:
+                    used[base] += 1
+            taken.add(name)
+            names.append(name)
         return names
 
     def _infer_pivot_row_column(self, frame: pd.DataFrame) -> str:
@@ -826,16 +873,7 @@ class AdminWorkbookTools:
         return 0
 
     def _coerce_numeric(self, series: pd.Series) -> pd.Series:
-        def clean(value: object) -> object:
-            if is_blank(value):
-                return pd.NA
-            if isinstance(value, (int, float)):
-                return value
-            text = str(value).strip()
-            text = re.sub(r"[\s,원₩$]", "", text)
-            return text
-
-        return pd.to_numeric(series.map(clean), errors="coerce")
+        return pd.to_numeric(series.map(read_number), errors="coerce")
 
     def _normalize_aggregation(self, aggregation: str) -> str:
         key = normalize_header(aggregation)
@@ -854,7 +892,9 @@ class AdminWorkbookTools:
     def _pivot_label(self, value: object) -> str:
         if is_blank(value):
             return "(빈값)"
-        return str(value).strip()
+        label = str(value).strip()
+        # 요약표가 붙이는 마지막 줄과 이름이 겹치면 pandas가 멈춘다.
+        return f"{label}(원본)" if label == "합계" or label in PIVOT_TOTAL_LABELS.values() else label
 
     def _make_pivot_frame(
         self,
@@ -868,6 +908,7 @@ class AdminWorkbookTools:
         if work.empty:
             return pd.DataFrame([{"안내": "요약할 데이터가 없습니다."}])
         aggfunc = AGGREGATION_FUNCTIONS[aggregation]
+        total_label = PIVOT_TOTAL_LABELS.get(aggregation, "합계")
         if column_column:
             pivot = pd.pivot_table(
                 work,
@@ -877,21 +918,21 @@ class AdminWorkbookTools:
                 aggfunc=aggfunc,
                 fill_value=0,
                 margins=True,
-                margins_name="합계",
+                margins_name=total_label,
                 dropna=False,
             ).reset_index()
             pivot.columns = [str(column) for column in pivot.columns]
-            if "합계" in pivot.columns:
-                total_rows = pivot[pivot[row_column] == "합계"]
-                body = pivot[pivot[row_column] != "합계"].copy()
-                body = body.sort_values("합계", ascending=False, kind="stable")
+            if total_label in pivot.columns:
+                total_rows = pivot[pivot[row_column] == total_label]
+                body = pivot[pivot[row_column] != total_label].copy()
+                body = body.sort_values(total_label, ascending=False, kind="stable")
                 pivot = pd.concat([body, total_rows], ignore_index=True)
             return pivot
 
         grouped = work.groupby(row_column, dropna=False)[values_column].agg(aggfunc).reset_index(name=output_value_column)
         grouped = grouped.sort_values(output_value_column, ascending=False, kind="stable")
         total_value = work[values_column].agg(aggfunc)
-        total = pd.DataFrame([{row_column: "합계", output_value_column: total_value}])
+        total = pd.DataFrame([{row_column: total_label, output_value_column: total_value}])
         return pd.concat([grouped, total], ignore_index=True)
 
     def _clean_pivot_display_numbers(self, frame: pd.DataFrame, label_columns: set[str]) -> pd.DataFrame:
@@ -920,17 +961,21 @@ class AdminWorkbookTools:
         row_column: str,
         column_column: str | None,
         output_value_column: str,
+        total_label: str,
     ) -> pd.DataFrame:
         if pivot_frame.empty or row_column not in pivot_frame.columns:
             return pd.DataFrame([{"안내": "상위목록을 만들 데이터가 없습니다."}])
-        body = pivot_frame[pivot_frame[row_column] != "합계"].copy()
+        body = pivot_frame[pivot_frame[row_column] != total_label].copy()
         if body.empty:
             return pd.DataFrame([{"안내": "상위목록을 만들 데이터가 없습니다."}])
-        measure_column = "합계" if column_column and "합계" in body.columns else output_value_column
+        measure_column = total_label if column_column and total_label in body.columns else output_value_column
         if measure_column not in body.columns:
             measure_column = next((column for column in body.columns if column != row_column), row_column)
         body = body.sort_values(measure_column, ascending=False, kind="stable").head(30).reset_index(drop=True)
-        body.insert(0, "순위", range(1, len(body) + 1))
+        rank = "순위"
+        while rank in body.columns:  # 평가 명단에는 '순위' 열이 이미 있다.
+            rank = f"요약 {rank}"
+        body.insert(0, rank, range(1, len(body) + 1))
         return body
 
     def _pivot_guide_frame(
@@ -942,6 +987,7 @@ class AdminWorkbookTools:
         aggregation: str,
         source_rows: int,
         invalid_rows: int,
+        total_rows: int = 0,
     ) -> pd.DataFrame:
         metadata = metadata or {}
         rows = [
@@ -952,6 +998,7 @@ class AdminWorkbookTools:
             {"항목": "값 열", "내용": value_column or COUNT_DISPLAY_COLUMN},
             {"항목": "집계 방식", "내용": aggregation},
             {"항목": "원본 행 수", "내용": source_rows},
+            {"항목": "뺀 합계 행", "내용": total_rows},
             {"항목": "숫자 오류 행", "내용": invalid_rows},
             {"항목": "주의", "내용": "원본 파일은 수정하지 않았습니다. 이 파일은 실행 시점의 요약표입니다."},
         ]
@@ -1037,10 +1084,12 @@ class AdminWorkbookTools:
         original_row_numbers: list[int],
     ) -> None:
         columns = set(map(str, frame.columns))
-        if {"원본 파일명", "원본 시트명", "원본 행 번호"} & columns:
-            names = ("처리 원본 파일명", "처리 원본 시트명", "처리 원본 행 번호")
-        else:
-            names = ("원본 파일명", "원본 시트명", "원본 행 번호")
+        names = ("원본 파일명", "원본 시트명", "원본 행 번호")
+        times = 1
+        while columns & set(names):  # 정리한 파일을 거듭 정리하면 앞의 이름이 이미 있다.
+            mark = "처리" if times == 1 else f"처리{times}"
+            names = (f"{mark} 원본 파일명", f"{mark} 원본 시트명", f"{mark} 원본 행 번호")
+            times += 1
         frame.insert(0, names[2], original_row_numbers)
         frame.insert(0, names[1], metadata["sheet_name"])
         frame.insert(0, names[0], metadata["file_name"])

@@ -1,0 +1,179 @@
+"""두 파일을 합칠 때 다른 값과 다르게 적은 기준값을 말없이 지나가지 않는지 확인한다. 자료는 모두 지어낸 것이다."""
+import pandas as pd
+import pytest
+
+from vhlookup_app.tk_main import skipped_file_notices
+from vhlookup_core.consolidation import ConsolidationEngine
+from vhlookup_core.report import ReportWriter
+from vhlookup_core.workbook_diff import WorkbookDiffEngine, WorkbookDiffReportWriter
+
+HEAD = ["사번", "성명", "부서"]
+
+
+def _save(folder, name, rows):
+    path = folder / name
+    pd.DataFrame(rows[1:], columns=rows[0]).to_excel(path, index=False)
+    return path
+
+
+def _review(result, folder):
+    out = folder / "out.xlsx"
+    ReportWriter().write_xlsx(result, out, include_privacy_scan=False)
+    return pd.read_excel(out, sheet_name="확인사항", dtype=str).fillna("").to_dict("records")
+
+
+def _lines(result, folder, kind):
+    return [row for row in _review(result, folder) if row["구분"] == kind]
+
+
+def test_different_value_in_a_shared_column_is_reported_and_both_values_are_kept(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [HEAD, ["A1", "가상일", "총무과"], ["A2", "가상이", "인사과"], ["A3", "가상삼", "감사실"]])
+    second = _save(tmp_path, "급여.xlsx", [[*HEAD, "급여"], ["A3", "가상삼", "감사실", 300], ["A1", "가상일", "총무과", 100], ["A2", "가상이", "재무과", 200]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second])
+
+    assert list(result.result_frame.columns) == ["사번", "성명", "부서", "부서_급여", "급여"]
+    assert result.result_frame["부서"].tolist() == ["총무과", "인사과", "감사실"]
+    assert result.result_frame["부서_급여"].tolist() == ["총무과", "재무과", "감사실"]
+    line, = _lines(result, tmp_path, "두 파일의 값이 다름")
+    assert (line["파일명"], line["원본 행"], line["결과 행"]) == ("명단.xlsx", "3", "3")
+    assert "명단.xlsx 3행은 '인사과', 급여.xlsx 4행은 '재무과'" in line["판단 내용"]
+    assert any("'부서' 1행" in notice for notice in skipped_file_notices(result))
+
+
+@pytest.mark.parametrize("options", [{"preferred_base_key_columns": ("사번",)}, "manual"])
+def test_different_value_is_reported_when_the_key_or_columns_were_chosen_by_hand(tmp_path, options):
+    first = _save(tmp_path, "명단.xlsx", [HEAD, ["A1", "가상일", "총무과"], ["A2", "가상이", "인사과"]])
+    second = _save(tmp_path, "급여.xlsx", [[*HEAD, "급여"], ["A1", "가상일", "기획과", 100], ["A2", "가상이", "인사과", 200]])
+    if options == "manual":
+        options = {"merge_plans_by_file": {str(second): {"base_key_columns": ("사번",), "source_key_columns": ("사번",), "value_columns": ("급여",)}}}
+    result = ConsolidationEngine().merge_files_by_columns([first, second], **options)
+
+    line, = _lines(result, tmp_path, "두 파일의 값이 다름")
+    assert "'총무과'" in line["판단 내용"] and "'기획과'" in line["판단 내용"]
+
+
+def test_shared_columns_with_the_same_values_add_nothing(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["연번", "사번", "기본급", "입사일"], [1, "A1", "1,200,000", "2020-01-02"], [2, "A2", "2,000,000", "2021-03-04"]])
+    second = _save(tmp_path, "수당.xlsx", [["연번", "사번", "기본급", "입사일", "수당"], [1, "A2", 2000000, "2021.3.4", 2], [2, "A1", 1200000, "2020.1.2", 1]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second])
+
+    assert list(result.result_frame.columns) == ["연번", "사번", "기본급", "입사일", "수당"]
+    assert not _lines(result, tmp_path, "두 파일의 값이 다름")
+
+
+def test_value_missing_in_the_first_file_is_reported_in_one_line(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [HEAD, *[[f"A{i}", f"가상{i}", None if i < 9 else "총무과"] for i in range(12)]])
+    second = _save(tmp_path, "급여.xlsx", [[*HEAD, "급여"], *[[f"A{i}", f"가상{i}", "총무과", i] for i in range(12)]])
+    line, = _lines(ConsolidationEngine().merge_files_by_columns([first, second]), tmp_path, "두 파일의 값이 다름")
+
+    assert "명단.xlsx 2행은 빈칸, 급여.xlsx 2행은 '총무과'" in line["판단 내용"] and "등 9행" in line["판단 내용"]
+    assert line["결과 행"] == "2~10"
+
+
+def test_people_only_in_the_second_file_keep_their_name(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [HEAD, ["A1", "가상일", "총무과"], ["A2", "가상이", "인사과"], ["A3", "가상삼", "인사과"]])
+    second = _save(tmp_path, "급여.xlsx", [[*HEAD, "급여"], ["A1", "가상일", "총무과", 1], ["A2", "가상이", "인사과", 2], ["A3", "가상삼", "인사과", 3], ["A9", "가상구", "감사실", 9]])
+    frame = ConsolidationEngine().merge_files_by_columns([first, second]).result_frame
+
+    assert frame.iloc[-1].tolist() == ["A9", "가상구", "감사실", 9]
+
+
+def test_difference_between_the_second_and_third_file_points_at_those_files(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["A1", "가상일"], ["A2", "가상이"], ["A3", "가상삼"]])
+    second = _save(tmp_path, "직급.xlsx", [["사번", "직급"], ["A2", "대리"], ["A1", "과장"], ["A3", "사원"]])
+    third = _save(tmp_path, "교육.xlsx", [["사번", "직급", "교육명"], ["A1", "차장", "청렴"], ["A2", "대리", "안전"], ["A3", "사원", "보안"]])
+    line, = _lines(ConsolidationEngine().merge_files_by_columns([first, second, third]), tmp_path, "두 파일의 값이 다름")
+
+    assert "직급.xlsx 3행은 '과장', 교육.xlsx 2행은 '차장'" in line["판단 내용"]
+
+
+def test_many_differences_are_listed_up_to_a_limit_and_counted(tmp_path):
+    first = _save(tmp_path, "예산.xlsx", [["사번", "금액"], *[[f"A{i}", i] for i in range(400)]])
+    second = _save(tmp_path, "집행.xlsx", [["사번", "금액", "비고"], *[[f"A{i}", i + 5000, "가"] for i in range(400)]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second])
+    lines = _lines(result, tmp_path, "두 파일의 값이 다름")
+
+    assert len(lines) == 301 and "그 밖에 100행" in lines[-1]["판단 내용"]
+    assert any("'금액' 400행" in notice for notice in skipped_file_notices(result))
+
+
+def test_keys_that_differ_only_by_separator_are_named_but_not_joined(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["A001", "가상일"], ["A-002", "가상이"], ["A003", "가상삼"], ["A004", "가상사"]])
+    second = _save(tmp_path, "급여.xlsx", [["사번", "급여"], ["A001", 100], ["A002", 200], ["A003", 300], ["A004", 400]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second])
+
+    line, = _lines(result, tmp_path, "표기만 다른 기준값")
+    assert line["원본 행"] == "3" and "'A-002', 급여.xlsx 3행의 'A002'" in line["판단 내용"]
+    assert len(result.result_frame) == 5
+    assert any("1개" in notice and "하이픈" in notice for notice in skipped_file_notices(result))
+
+
+def test_separator_twins_leaves_out_keys_it_cannot_tell_apart():
+    from vhlookup_core.keys import separator_twins
+
+    keys = lambda *values: pd.Series(values)
+    assert separator_twins(keys("A-1", "B 2", "c3"), keys("C3", "A1", "B-2")) == {0: 1, 1: 2, 2: 0}
+    assert separator_twins(keys("1-11"), keys("11-1")) == {}
+    assert separator_twins(keys("1-11", "111"), keys("111")) == {}
+    assert separator_twins(keys("", "A1"), keys("", "A1")) == {}
+
+
+def test_leading_zero_match_is_reported(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["00123", "가상일"], ["10124", "가상이"], ["10125", "가상삼"]])
+    second = _save(tmp_path, "급여.xlsx", [["사번", "급여"], [10125, 300], [10124, 200], [123, 100]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second], preferred_base_key_columns=("사번",))
+
+    assert result.result_frame["급여"].tolist() == [100, 200, 300]
+    line, = _lines(result, tmp_path, "앞자리 0이 다른 기준값")
+    assert "명단.xlsx 2행 '00123', 급여.xlsx 4행 '123'" in line["판단 내용"]
+
+
+def test_duplicate_key_message_shows_how_each_row_was_written(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["0123", "가상일"], ["123", "나상일"], ["0200", "가상이"]])
+    second = _save(tmp_path, "급여.xlsx", [["사번", "급여"], [123, 100], [200, 200]])
+    lines = _lines(ConsolidationEngine().merge_files_by_columns([first, second], preferred_base_key_columns=("사번",)), tmp_path, "기준값 중복")
+
+    assert len(lines) == 2 and all("2행 '0123', 3행 '123'" in line["판단 내용"] for line in lines)
+
+
+def test_row_merge_names_people_submitted_by_two_files(tmp_path):
+    first = _save(tmp_path, "총무.xlsx", [HEAD, ["A1", "가상일", "총무과"], ["A2", "가상이", "총무과"]])
+    second = _save(tmp_path, "인사.xlsx", [HEAD, ["A3", "가상삼", "인사과"], ["A2", "가상이", "인사과"]])
+    line, = _lines(ConsolidationEngine().consolidate_files([first, second], sort_key_columns=["사번"]), tmp_path, "기준값이 겹치는 행")
+    assert "A2(총무.xlsx 3행, 인사.xlsx 3행)" in line["판단 내용"]
+    assert not _lines(ConsolidationEngine().consolidate_files([first, second]), tmp_path, "기준값이 겹치는 행")
+
+
+def test_before_after_check_names_keys_written_differently(tmp_path):
+    before = _save(tmp_path, "전.xlsx", [HEAD, ["A001", "가상일", "총무과"], ["A-002", "가상이", "인사과"], ["A003", "가상삼", "감사실"]])
+    after = _save(tmp_path, "후.xlsx", [HEAD, ["A001", "가상일", "총무과"], ["A003", "가상삼", "감사실"], ["A002", "가상이", "인사과"]])
+    result = WorkbookDiffEngine().compare_files(before, after)
+    note, = result.key_notes
+    assert (note["전 값"], note["후 값"], note["위치"]) == ("'A-002'", "'A002'", "전 파일 3행 / 후 파일 4행")
+    out = WorkbookDiffReportWriter().write_xlsx(result, tmp_path / "out.xlsx")
+    assert "기준값 표기" in pd.read_excel(out, sheet_name="확인사항")["구분"].tolist()
+
+    before = _save(tmp_path, "전2.xlsx", [HEAD, ["00123", "가상일", "총무과"], ["00124", "가상이", "인사과"]])
+    after = _save(tmp_path, "후2.xlsx", [HEAD, [123, "가상일", "총무과"], [124, "가상이", "인사과"]])
+    result = WorkbookDiffEngine().compare_files(before, after)
+    note, = result.key_notes
+    assert note["상태"] == "앞자리 0만 다름" and "'00123'" in note["전 값"] and "2행은" in note["확인할 점"]
+    assert result.summary["changed_cell_count"] == 0
+
+
+def test_large_lists_in_a_different_order_are_matched_by_the_person_not_the_department(tmp_path):
+    count = 2600
+    people = list(range(count))
+    pd.DataFrame({"사번": [f"A{i:06d}" for i in people], "부서": [f"부서{i % 30}" for i in people]}).to_excel(
+        tmp_path / "명단.xlsx", index=False
+    )
+    people.reverse()
+    pd.DataFrame(
+        {"사번": [f"A{i:06d}" for i in people], "부서": [f"부서{i % 30}" for i in people], "급여": people}
+    ).to_excel(tmp_path / "급여.xlsx", index=False)
+
+    result = ConsolidationEngine().merge_files_by_columns([tmp_path / "명단.xlsx", tmp_path / "급여.xlsx"])
+
+    assert len(result.result_frame) == count
+    assert list(result.result_frame["급여"]) == list(range(count))
+    assert not result.issues

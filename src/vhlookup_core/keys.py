@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from itertools import combinations
 from typing import Any
@@ -8,12 +9,37 @@ import pandas as pd
 
 from vhlookup_core.mapper import ColumnMapper
 from vhlookup_core.models import KeyCandidate, KeySpec
-from vhlookup_core.normalization import normalize_header, normalize_key_parts
+from vhlookup_core.normalization import is_blank, is_total_label, normalize_header, normalize_key_parts, normalize_key_value
 
 
 _IDENTIFIER_KEY_HINTS = ("사번", "직원번호", "직원id", "employeeid", "empid", "기관코드", "orgcode")
 _PERIOD_KEY_HINTS = ("지급월", "기준월", "귀속월", "월", "날짜", "일자", "date", "month")
 KEY_SCORE_ROW_LIMIT = 1000
+# 행에 매긴 번호의 이름. 제목이 빈 열은 "Column 1"처럼 읽는다.
+_ROW_NUMBER_TITLE_RE = re.compile(r"#|연번|순번|번호|일련번호|행번호|순서|순|순위|구분|no|num|seq|index|column\d+")
+
+
+def row_numbers(title: object, values: pd.Series) -> list[int]:
+    """'연번', '순위'처럼 행에 매긴 번호 열이면 위에서부터 그 번호들, 아니면 빈 목록. 빈칸과 합계 줄은 뺀다."""
+    if not _ROW_NUMBER_TITLE_RE.fullmatch(normalize_header(title)):
+        return []
+    texts = [normalize_key_value(value, "loose_numeric") for value in values if not is_blank(value) and not is_total_label(value)]
+    return [int(text) for text in texts] if all(text.isdecimal() for text in texts) else []
+
+
+def counts_rows(title: object, values: pd.Series) -> bool:
+    """파일마다 위에서부터 새로 매기는 번호 열인지. 번호가 건너뛰거나 섞여 있으면 행을 따라다니는 번호로 본다."""
+    if normalize_header(title) == "원본행번호":
+        return True
+    numbers = row_numbers(title, values)
+    return bool(numbers) and all(later in (number + 1, 1) for number, later in zip(numbers, numbers[1:]))
+
+
+def shared_row_count_column(reference: pd.DataFrame, target: pd.DataFrame) -> str | None:
+    """두 표에 모두 새로 매긴 번호 열이 있으면 첫 표에서 쓰는 이름."""
+    if not any(counts_rows(column, target[column]) for column in target.columns):
+        return None
+    return next((str(column) for column in reference.columns if counts_rows(column, reference[column])), None)
 
 
 @dataclass(frozen=True)
@@ -38,14 +64,26 @@ class KeyRecommender:
         limit: int = 5,
         score_row_limit: int = KEY_SCORE_ROW_LIMIT,
     ) -> list[KeyCandidate]:
-        reference_sample = spread_sample(reference, score_row_limit)
-        target_sample = spread_sample(target, score_row_limit)
         mapping = self.mapper.map_columns(list(target.columns), list(reference.columns), threshold=0.80)
+        # '연번'은 파일마다 1부터 매겨 값이 늘 겹친다. 양쪽 다 그런 열로 맞추면 다른 사람의 값이 붙는다.
+        reference_counts = {column for column in reference.columns if counts_rows(column, reference[column])}
+        target_counts = {column for column in target.columns if counts_rows(column, target[column])}
+        reference_sample, target_sample = self._samples_of_same_rows(
+            reference, target, score_row_limit, reference_counts, target_counts
+        )
         pairs = [
             (reference_column, target_column)
             for reference_column, target_column in mapping.target_to_source.items()
+            if reference_column not in reference_counts or target_column not in target_counts
         ]
-        pairs = self._with_data_overlap_pairs(reference_sample, target_sample, pairs)
+        pairs = self._with_data_overlap_pairs(
+            reference_sample.drop(columns=list(reference_counts)),
+            target_sample.drop(columns=list(target_counts)),
+            pairs,
+        )
+        numbered = {
+            pair for pair in pairs if row_numbers(pair[0], reference[pair[0]]) or row_numbers(pair[1], target[pair[1]])
+        }
         candidates: list[KeyCandidate] = []
 
         single_candidates: list[tuple[tuple[str, str], KeyCandidate]] = []
@@ -54,7 +92,11 @@ class KeyRecommender:
             candidates.append(candidate)
             single_candidates.append((pair, candidate))
 
-        best_single = max((candidate for _pair, candidate in single_candidates), key=lambda item: item.score, default=None)
+        best_single = max(
+            (candidate for pair, candidate in single_candidates if pair not in numbered),
+            key=lambda item: item.score,
+            default=None,
+        )
         if (
             best_single is not None
             and best_single.score >= 0.98
@@ -73,7 +115,66 @@ class KeyRecommender:
                 reference_cols = tuple(item[0] for item in combo)
                 target_cols = tuple(item[1] for item in combo)
                 candidates.append(self._score(reference_sample, target_sample, reference_cols, target_cols))
-        return sorted(candidates, key=lambda item: item.score, reverse=True)[:limit]
+        candidates.sort(key=lambda item: item.score, reverse=True)
+        return self._numbered_last(candidates, numbered)[:limit]
+
+    def _samples_of_same_rows(
+        self, reference: pd.DataFrame, target: pd.DataFrame, limit: int, reference_counts: set[Any], target_counts: set[Any]
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """기준열 점수를 잴 표본. 큰 쪽 표본은 작은 쪽 표본에 있는 사람의 행으로 고른다.
+
+        두 파일에서 같은 간격으로만 뽑으면 줄 순서나 행 수가 다를 때 서로 다른 사람이 뽑혀 사번이 하나도 겹치지 않는다.
+        그러면 '부서'처럼 되풀이되는 열이 기준열이 되어 행이 몇 배로 불어난다.
+        """
+        samples = spread_sample(reference, limit), spread_sample(target, limit)
+        if max(len(reference), len(target)) <= limit:
+            return samples
+        left, right = (
+            self._distinct_columns(frame, sample, counts)
+            for frame, sample, counts in ((reference, samples[0], reference_counts), (target, samples[1], target_counts))
+        )
+        shares = [
+            (len(ours & theirs) / min(len(ours), len(theirs)), left_keys, right_keys)
+            for left_keys, ours in left
+            for right_keys, theirs in right
+        ]
+        share, left_keys, right_keys = max(shares, key=lambda item: item[0], default=(0.0, None, None))
+        if share < 0.1:
+            return samples
+        small_first = len(reference) <= len(target)
+        small, small_keys, large, large_keys = (
+            (reference, left_keys, target, right_keys) if small_first else (target, right_keys, reference, left_keys)
+        )
+        small_sample = spread_sample(small, limit)
+        same = large_keys.isin(set(small_keys.loc[small_sample.index]) - {""})
+        others = large[~large_keys.isin(set(small_keys))]
+        room = max(0, limit - int(same.sum()))
+        large_sample = pd.concat([spread_sample(large[same], limit * 3), spread_sample(others, room) if room else others.iloc[:0]])
+        return (small_sample, large_sample) if small_first else (large_sample, small_sample)
+
+    def _distinct_columns(self, frame: pd.DataFrame, sample: pd.DataFrame, counts: set[Any]) -> list[tuple[pd.Series, set[str]]]:
+        """행을 거의 하나씩 가려내는 열의 기준값(파일 전체)과 그 종류."""
+        found = []
+        for column in frame.columns:
+            keys = build_key_series(sample, (column,), "loose_numeric") if column not in counts else pd.Series(dtype=object)
+            filled = keys[keys != ""]
+            if len(filled) >= 0.9 * len(sample) and filled.nunique() >= 0.5 * len(filled):
+                whole = build_key_series(frame, (column,), "loose_numeric")
+                found.append((whole, set(whole) - {""}))
+            if len(found) == 8:
+                break
+        return found
+
+    def _numbered_last(self, candidates: list[KeyCandidate], numbered: set[tuple[str, str]]) -> list[KeyCandidate]:
+        """'순위'는 두 파일에서 뜻이 달라도 값이 겹친다. 행을 가려낼 다른 열이 있으면 그 뒤로 미룬다."""
+        first = [
+            candidate
+            for candidate in candidates
+            if numbered.isdisjoint(zip(candidate.reference_columns, candidate.target_columns))
+        ]
+        if not first or first[0].score < 0.6 or max(first[0].duplicate_ratio_reference, first[0].duplicate_ratio_target) > 0.1:
+            return candidates
+        return first + [candidate for candidate in candidates if candidate not in first]
 
     def _with_data_overlap_pairs(
         self,
@@ -218,6 +319,35 @@ def build_key_series(
         for row in frame.loc[:, list(columns)].itertuples(index=False, name=None)
     )
     return pd.Series(values, index=frame.index, dtype=object)
+
+
+_KEY_GAP_RE = re.compile(r"[\s\-\u2010-\u2015\u2212\u200b\ufeff]+")
+
+
+def separator_twins(left: pd.Series, right: pd.Series) -> dict[int, int]:
+    """공백, 하이픈, 대소문자만 달라 짝을 짓지 못한 기준값의 자리. 왼쪽 자리마다 오른쪽 자리를 준다.
+
+    빼고 나면 같아지는 값이 한쪽에 둘 이상이거나 끊은 자리가 다르면('1-11'과 '11-1') 넣지 않는다.
+    """
+
+    def places(keys: pd.Series) -> dict[str, dict[str, int]]:
+        found: dict[str, dict[str, int]] = {}
+        for index, key in keys.items():
+            if key:
+                found.setdefault(_KEY_GAP_RE.sub("", key).casefold(), {}).setdefault(key, int(index))
+        return found
+
+    twins: dict[int, int] = {}
+    right_places = places(right)
+    for squashed, left_keys in places(left).items():
+        right_keys = right_places.get(squashed, {})
+        if len(left_keys) != 1 or len(right_keys) != 1:
+            continue
+        (left_key, left_index), (right_key, right_index) = *left_keys.items(), *right_keys.items()
+        marked = [_KEY_GAP_RE.sub("-", key).casefold() for key in (left_key, right_key)]
+        if left_key != right_key and (squashed in marked or marked[0] == marked[1]):
+            twins[left_index] = right_index
+    return twins
 
 
 def duplicate_ratio(series: pd.Series) -> float:

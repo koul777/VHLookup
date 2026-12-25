@@ -6,7 +6,7 @@ from pathlib import Path
 import pandas as pd
 
 from vhlookup_core.header import HeaderDetector
-from vhlookup_core.loader import ExcelLoader
+from vhlookup_core.loader import ExcelLoader, data_files, failed_file_issue
 from vhlookup_core.mapper import ColumnMapper
 from vhlookup_core.models import ValidationIssue
 from vhlookup_core.normalization import display_value, is_blank, normalize_header
@@ -39,11 +39,7 @@ class InspectionEngine:
         source_path = Path(path)
         workflow_template = get_template(template) if isinstance(template, str) else template
         if source_path.is_dir():
-            files = sorted(
-                file
-                for file in source_path.iterdir()
-                if file.is_file() and file.suffix.lower() in self.supported_suffixes
-            )
+            files = data_files(source_path, self.supported_suffixes)
         else:
             files = [source_path]
 
@@ -150,15 +146,7 @@ class InspectionEngine:
                         "처리 상태": "실패",
                     }
                 )
-                issues.append(
-                    ValidationIssue(
-                        issue_type="file_processing_failed",
-                        message="파일 처리 실패",
-                        severity="error",
-                        file_name=file.name,
-                        details={"error": str(exc)},
-                    )
-                )
+                issues.append(failed_file_issue(file, exc))
 
         column_comparison = self._column_comparison_frame(columns_by_file)
         if not column_comparison.empty and column_comparison["누락 파일"].map(lambda value: bool(str(value).strip())).any():

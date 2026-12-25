@@ -7,6 +7,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from vhlookup_core.excel_comments import make_comment
+from vhlookup_core.excel_output import workbook_writer, write_frame
 from vhlookup_core.inspection import InspectionResult
 
 
@@ -16,25 +17,23 @@ WIDTH_SCAN_ROW_LIMIT = 200
 class InspectionReportWriter:
     def write_xlsx(self, result: InspectionResult, path: str | Path) -> Path:
         output_path = Path(path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        with workbook_writer(output_path) as writer:
             source_sheet_names = self._write_source_review_sheets(writer, result)
-            self._guide_frame(result).to_excel(writer, sheet_name="먼저확인", index=False)
-            result.files.to_excel(writer, sheet_name="파일점검", index=False)
-            result.sheets.to_excel(writer, sheet_name="시트헤더점검", index=False)
+            write_frame(writer, self._guide_frame(result), "먼저확인")
+            write_frame(writer, result.files, "파일점검")
+            write_frame(writer, result.sheets, "시트헤더점검")
             if not result.column_comparison.empty:
-                result.column_comparison.to_excel(writer, sheet_name="열비교", index=False)
+                write_frame(writer, result.column_comparison, "열비교")
             if not result.column_profiles.empty:
-                result.column_profiles.to_excel(writer, sheet_name="컬럼요약", index=False)
+                write_frame(writer, result.column_profiles, "컬럼요약")
             if not result.column_mappings.empty:
-                result.column_mappings.to_excel(writer, sheet_name="컬럼매칭점검", index=False)
-                self._mapping_evidence_frame(result).to_excel(writer, sheet_name="자동추천근거", index=False)
+                write_frame(writer, result.column_mappings, "컬럼매칭점검")
+                write_frame(writer, self._mapping_evidence_frame(result), "자동추천근거")
             if not result.privacy_records.empty:
-                result.privacy_records.to_excel(writer, sheet_name="개인정보점검", index=False)
-            self._issue_frame(result).to_excel(writer, sheet_name="확인필요", index=False)
-            pd.DataFrame(
-                [{"항목": key, "값": value} for key, value in result.summary.items()]
-            ).to_excel(writer, sheet_name="점검요약", index=False)
+                write_frame(writer, result.privacy_records, "개인정보점검")
+            write_frame(writer, self._issue_frame(result), "확인필요")
+            summary = pd.DataFrame([{"항목": key, "값": value} for key, value in result.summary.items()])
+            write_frame(writer, summary, "점검요약")
             self._style_workbook(writer.book)
             self._mark_source_review_sheets(writer.book, result, source_sheet_names)
         return output_path
@@ -44,7 +43,7 @@ class InspectionReportWriter:
         used = set()
         for file_name, frame in result.source_tables.items():
             sheet_name = self._unique_sheet_name(f"원본확인_{Path(file_name).stem}", used)
-            frame.to_excel(writer, sheet_name=sheet_name, index=False)
+            write_frame(writer, frame, sheet_name)
             sheet_names[file_name] = sheet_name
         return sheet_names
 

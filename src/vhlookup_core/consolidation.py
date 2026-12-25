@@ -9,16 +9,29 @@ import pandas as pd
 
 from vhlookup_core.auto import AutoLookupPlanner
 from vhlookup_core.header import HeaderDetector
-from vhlookup_core.loader import ExcelLoader
+from vhlookup_core.keys import build_key_series, counts_rows
+from vhlookup_core.loader import ExcelLoader, FileReadError, data_files, failed_file_issue, file_labels
 from vhlookup_core.mapper import ColumnMapper
 from vhlookup_core.merge import MergeEngine
-from vhlookup_core.models import JobResult, KeySpec, ValidationIssue
-from vhlookup_core.sheet import SheetDetector
+from vhlookup_core.models import JobResult, KeySpec, SheetData, ValidationIssue
+from vhlookup_core.normalization import (
+    display_value,
+    is_blank,
+    normalize_header,
+    normalize_key_value,
+    only_notation_differs,
+    sort_ranks,
+    total_row_mask,
+)
+from vhlookup_core.sheet import SheetDetector, left_out_issues, left_out_message
 from vhlookup_core.templates import WorkflowTemplate, get_template
-from vhlookup_core.validation import ValidationEngine, ValidationProfile
+from vhlookup_core.validation import SOURCE_FILE, SOURCE_ROW, SOURCE_SHEET, ValidationEngine, ValidationProfile
 
 
 ProgressCallback = Callable[[int, str], None]
+Place = tuple[str, str, int]  # 파일, 시트, 원본 엑셀의 행
+VALUE_DIFFERENCE_LIMIT = 300  # 열마다 확인사항에 한 줄씩 적는 수. 나머지는 한 줄로 묶는다.
+EXAMPLE_LIMIT = 5
 
 
 class ConsolidationEngine:
@@ -107,14 +120,8 @@ class ConsolidationEngine:
         template: WorkflowTemplate | str | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> JobResult:
-        folder_path = Path(folder)
-        if not folder_path.exists():
-            raise FileNotFoundError(folder_path)
-        files = sorted(
-            path for path in folder_path.iterdir() if path.is_file() and path.suffix.lower() in self.supported_suffixes
-        )
         return self.consolidate_files(
-            files,
+            data_files(folder, self.supported_suffixes),
             standard_columns=standard_columns,
             scan_rows=scan_rows,
             template=template,
@@ -143,18 +150,23 @@ class ConsolidationEngine:
             standard_columns = list(workflow_template.standard_columns)
         resolved_standard_columns = standard_columns
         mapping_count = 0
+        used_sheets: list[str] = []
 
+        labels = file_labels(files)
         total_files = max(len(files), 1)
         for file_index, file in enumerate(files, start=1):
             path = Path(file)
+            file_name = labels[path]
             try:
                 self._emit_progress(
                     progress_callback,
                     5 + int((file_index - 1) / total_files * 65),
-                    f"{file_index}/{len(files)} 파일 읽는 중: {path.name}",
+                    f"{file_index}/{len(files)} 파일 읽는 중: {file_name}",
                 )
                 source = self.loader.load(path, max_rows=max_rows_per_file)
-                sheet = self.sheet_detector.select(source)
+                sheet = self.sheet_detector.select(source, prefer=used_sheets)
+                used_sheets.append(sheet.name)
+                issues.extend(self._left_out_sheet_issues(sheet, file_name))
                 detection = self.header_detector.detect(sheet, scan_rows=scan_rows)
                 table = self.header_detector.apply(sheet, detection)
                 if resolved_standard_columns is None:
@@ -169,7 +181,7 @@ class ConsolidationEngine:
                 mapping_records.append(
                     {
                         "역할": "헤더 자동탐지",
-                        "파일명": path.name,
+                        "파일명": file_name,
                         "시트명": sheet.name,
                         "원본 컬럼": "",
                         "표준 컬럼": "",
@@ -182,7 +194,7 @@ class ConsolidationEngine:
                     mapping_records.append(
                         {
                             "역할": "컬럼 매칭",
-                            "파일명": path.name,
+                            "파일명": file_name,
                             "시트명": sheet.name,
                             "원본 컬럼": source_column,
                             "표준 컬럼": target_column,
@@ -210,7 +222,7 @@ class ConsolidationEngine:
                     mapping_records.append(
                         {
                             "역할": "원본 컬럼 보존",
-                            "파일명": path.name,
+                            "파일명": file_name,
                             "시트명": sheet.name,
                             "원본 컬럼": source_column,
                             "표준 컬럼": output_column,
@@ -219,11 +231,11 @@ class ConsolidationEngine:
                             "검토 메모": "",
                         }
                     )
-                output.insert(0, "원본 행 번호", range(detection.data_start_row_number, detection.data_start_row_number + len(output)))
-                output.insert(0, "원본 시트명", sheet.name)
-                output.insert(0, "원본 파일명", path.name)
-                produced_columns_by_file[path.name] = produced_columns
-                sheet_by_file[path.name] = sheet.name
+                output.insert(0, SOURCE_ROW, self.header_detector.source_rows(sheet, detection))
+                output.insert(0, SOURCE_SHEET, sheet.name)
+                output.insert(0, SOURCE_FILE, file_name)
+                produced_columns_by_file[file_name] = produced_columns
+                sheet_by_file[file_name] = sheet.name
                 frames.append(output)
                 for warning in detection.warnings + mapping.warnings:
                     issues.append(
@@ -231,25 +243,17 @@ class ConsolidationEngine:
                             issue_type="auto_detection_warning",
                             message=warning,
                             severity="info",
-                            file_name=path.name,
+                            file_name=file_name,
                             sheet_name=sheet.name,
                         )
                     )
                 self._emit_progress(
                     progress_callback,
                     5 + int(file_index / total_files * 65),
-                    f"{file_index}/{len(files)} 파일 정리 완료: {path.name}",
+                    f"{file_index}/{len(files)} 파일 정리 완료: {file_name}",
                 )
             except Exception as exc:
-                issues.append(
-                    ValidationIssue(
-                        issue_type="file_processing_failed",
-                        message="파일 처리 실패",
-                        severity="error",
-                        file_name=path.name,
-                        details={"error": str(exc)},
-                    )
-                )
+                issues.append(failed_file_issue(path, exc, file_name))
 
         self._emit_progress(progress_callback, 74, "파일을 하나의 표로 합치는 중")
         result = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -257,7 +261,7 @@ class ConsolidationEngine:
             column for column in (sort_key_columns or []) if column in result.columns
         ]
         if resolved_sort_columns:
-            result = result.sort_values(by=resolved_sort_columns, kind="stable", ignore_index=True)
+            result = result.sort_values(by=resolved_sort_columns, kind="stable", ignore_index=True, key=sort_ranks)
             mapping_records.append(
                 {
                     "역할": "기준열 정렬",
@@ -274,6 +278,8 @@ class ConsolidationEngine:
             self._emit_progress(progress_callback, 78, "결과 값 검증 중")
             issues.extend(self.validation_engine.validate_frame(result, validation_profile))
             issues.extend(self._one_sided_column_issues(result, produced_columns_by_file, sheet_by_file))
+            issues.extend(self._total_row_issues(result))
+            issues.extend(self._repeated_key_issues(result, resolved_sort_columns))
             issues = self._attach_result_indices(result, issues)
         self._emit_progress(progress_callback, 84, "결과표 정리 중")
         public_result = self._drop_tracking_columns(result)
@@ -310,28 +316,34 @@ class ConsolidationEngine:
         preferred_base_key_columns: tuple[str, ...] | None = None,
         progress_callback: ProgressCallback | None = None,
     ) -> JobResult:
-        loaded: list[tuple[Path, str, pd.DataFrame]] = []
+        loaded: list[tuple[int, Path, str, pd.DataFrame, list[tuple[str, str, int]]]] = []
         issues: list[ValidationIssue] = []
         mapping_records: list[dict[str, object]] = []
+        used_sheets: list[str] = []
 
+        labels = file_labels(files)
         total_files = max(len(files), 1)
         for file_index, file in enumerate(files, start=1):
             path = Path(file)
+            file_name = labels[path]
             try:
                 self._emit_progress(
                     progress_callback,
                     5 + int((file_index - 1) / total_files * 35),
-                    f"{file_index}/{len(files)} 파일 읽는 중: {path.name}",
+                    f"{file_index}/{len(files)} 파일 읽는 중: {file_name}",
                 )
                 source = self.loader.load(path, max_rows=max_rows_per_file)
-                sheet = self.sheet_detector.select(source)
+                sheet = self.sheet_detector.select(source, prefer=used_sheets)
+                used_sheets.append(sheet.name)
+                issues.extend(self._left_out_sheet_issues(sheet, file_name))
                 detection = self.header_detector.detect(sheet, scan_rows=scan_rows)
                 table = self.header_detector.apply(sheet, detection)
-                loaded.append((path, sheet.name, table))
+                places = [(file_name, sheet.name, row) for row in self.header_detector.source_rows(sheet, detection)]
+                loaded.append((file_index, path, sheet.name, table, places))
                 mapping_records.append(
                     {
                         "역할": "헤더 자동탐지",
-                        "파일명": path.name,
+                        "파일명": file_name,
                         "시트명": sheet.name,
                         "원본 컬럼": "",
                         "표준 컬럼": "",
@@ -343,18 +355,10 @@ class ConsolidationEngine:
                 self._emit_progress(
                     progress_callback,
                     5 + int(file_index / total_files * 35),
-                    f"{file_index}/{len(files)} 파일 읽기 완료: {path.name}",
+                    f"{file_index}/{len(files)} 파일 읽기 완료: {file_name}",
                 )
             except Exception as exc:
-                issues.append(
-                    ValidationIssue(
-                        issue_type="file_processing_failed",
-                        message="파일 처리 실패",
-                        severity="error",
-                        file_name=path.name,
-                        details={"error": str(exc)},
-                    )
-                )
+                issues.append(failed_file_issue(path, exc, file_name))
 
         if not loaded:
             return JobResult(
@@ -372,32 +376,39 @@ class ConsolidationEngine:
             )
 
         self._emit_progress(progress_callback, 43, "기준 표 준비 중")
-        base_path, base_sheet, base_table = loaded[0]
+        base_index, base_path, base_sheet, base_table, base_places = loaded[0]
+        if base_index != 1:
+            # 둘째 파일을 기준으로 삼으면 묻지 않고 다른 표가 나온다.
+            reason = next(issue.message for issue in issues if issue.issue_type == "file_processing_failed")
+            raise FileReadError(f"기준이 되는 첫 파일을 읽지 못해 열 합치기를 멈췄습니다. {labels[Path(files[0])]}: {reason}")
         result = base_table.reset_index(drop=True).copy()
+        result_places = list(base_places)  # 결과표의 행마다 원본이 어느 파일 몇 행인지
+        column_places: dict[str, dict[int, Place]] = {}  # 뒤에 붙인 열의 칸마다 원본이 어느 파일 몇 행인지
         mapping_records.append(
             {
-                "역할": "열 합치기 기준표",
-                "파일명": base_path.name,
+                "역할": "첫 파일",
+                "파일명": labels[base_path],
                 "시트명": base_sheet,
                 "원본 컬럼": "",
                 "표준 컬럼": "",
                 "신뢰도": 1.0,
-                "추천 방식": "첫 번째 선택 파일을 기준 표로 사용",
-                "검토 메모": "나머지 파일은 자동 키 매칭으로 오른쪽에 붙입니다.",
+                "추천 방식": "이 파일의 행을 왼쪽에 그대로 두었습니다.",
+                "검토 메모": "나머지 파일은 기준값으로 짝을 찾아 오른쪽에 붙였습니다.",
             }
         )
 
         planner = AutoLookupPlanner()
         merger = MergeEngine()
         merge_total = max(len(loaded) - 1, 1)
-        for merge_index, (path, sheet_name, table) in enumerate(loaded[1:], start=1):
-            file_order = merge_index + 1
+        for merge_index, (file_order, path, sheet_name, table, places) in enumerate(loaded[1:], start=1):
+            file_name = labels[path]
+            column_suffix = f"_{file_name.removesuffix(path.suffix)}"
             reference = table.reset_index(drop=True).copy()
             try:
                 self._emit_progress(
                     progress_callback,
                     45 + int((merge_index - 1) / merge_total * 35),
-                    f"{file_order}번째 파일 키 찾는 중: {path.name}",
+                    f"{file_order}번째 파일 키 찾는 중: {file_name}",
                 )
                 manual_plan = self._mapping_for_file(merge_plans_by_file, path)
                 if manual_plan:
@@ -417,22 +428,14 @@ class ConsolidationEngine:
                         target_key_columns=target_keys,
                         normalization=normalization,  # type: ignore[arg-type]
                     )
-                    merge_result = merger.merge_lookup(
-                        reference,
-                        result,
-                        key_spec,
-                        list(value_columns),
-                        output_suffix=f"_{path.stem}",
-                        include_unmatched_reference=True,
-                    )
-                    result = merge_result.result_frame
-                    issues.extend(
-                        self._annotate_column_merge_issues(merge_result.issues, path.name, sheet_name, file_order)
+                    result, _extra = self._attach_columns(
+                        merger, reference, result, key_spec, value_columns, column_suffix, False,
+                        issues, file_order, file_name, places, result_places, column_places,
                     )
                     mapping_records.append(
                         {
                             "역할": "사용자 선택 키 컬럼",
-                            "파일명": path.name,
+                            "파일명": file_name,
                             "시트명": sheet_name,
                             "기준표 컬럼": " + ".join(reference_keys),
                             "대상표 컬럼": " + ".join(target_keys),
@@ -447,7 +450,7 @@ class ConsolidationEngine:
                         mapping_records.append(
                             {
                                 "역할": "사용자 선택 가져올 컬럼",
-                                "파일명": path.name,
+                                "파일명": file_name,
                                 "시트명": sheet_name,
                                 "기준표 컬럼": value_column,
                                 "대상표 컬럼": "",
@@ -459,7 +462,7 @@ class ConsolidationEngine:
                     self._emit_progress(
                         progress_callback,
                         45 + int(merge_index / merge_total * 35),
-                        f"{file_order}번째 파일 열 붙이기 완료: {path.name}",
+                        f"{file_order}번째 파일 열 붙이기 완료: {file_name}",
                     )
                     continue
 
@@ -482,7 +485,7 @@ class ConsolidationEngine:
                     mapping_records.append(
                         {
                             "역할": "사용자 선택 기준열",
-                            "파일명": path.name,
+                            "파일명": file_name,
                             "시트명": sheet_name,
                             "기준표 컬럼": " + ".join(reference_key_columns),
                             "대상표 컬럼": " + ".join(base_key_columns),
@@ -493,42 +496,47 @@ class ConsolidationEngine:
                     )
                 else:
                     plan = planner.infer_lookup_plan(reference, result)
-                merge_result = merger.merge_lookup(
-                    reference,
-                    result,
-                    plan.key_spec,
-                    list(plan.value_columns),
-                    output_suffix=f"_{path.stem}",
-                    include_unmatched_reference=True,
+                result, extra_columns = self._attach_columns(
+                    merger, reference, result, plan.key_spec, plan.value_columns, column_suffix, not base_key_columns,
+                    issues, file_order, file_name, places, result_places, column_places,
                 )
-                result = merge_result.result_frame
-                issues.extend(
-                    self._annotate_column_merge_issues(merge_result.issues, path.name, sheet_name, file_order)
-                )
+                for source_column, output_column in extra_columns.items():
+                    mapping_records.append(
+                        {
+                            "역할": "가져올 컬럼",
+                            "파일명": file_name,
+                            "시트명": sheet_name,
+                            "기준표 컬럼": source_column,
+                            "대상표 컬럼": "",
+                            "신뢰도": 1.0,
+                            "추천 방식": f"이미 있는 열이지만 값이 다른 행이 있어 '{output_column}'(으)로 따로 붙였습니다.",
+                            "검토 메모": "",
+                        }
+                    )
                 for warning in plan.warnings:
                     issues.append(
                         ValidationIssue(
                             issue_type="auto_key_warning",
                             message=warning,
                             severity="warning",
-                            file_name=path.name,
+                            file_name=file_name,
                             sheet_name=sheet_name,
                         )
                     )
                 for row in plan.evidence_rows:
                     evidence = dict(row)
-                    evidence["파일명"] = path.name
+                    evidence["파일명"] = file_name
                     evidence["시트명"] = sheet_name
                     mapping_records.append(evidence)
                 self._emit_progress(
                     progress_callback,
                     45 + int(merge_index / merge_total * 35),
-                    f"{file_order}번째 파일 열 붙이기 완료: {path.name}",
+                    f"{file_order}번째 파일 열 붙이기 완료: {file_name}",
                 )
             except Exception as exc:
                 raise ValueError(
-                    f"{file_order}번째 파일({path.name})의 열 합치기를 중단했습니다. "
-                    f"키 컬럼을 확인하거나 행 합치기를 선택하세요. 원인: {exc}"
+                    f"{file_order}번째 파일({file_name})의 열 합치기를 중단했습니다. "
+                    f"키 컬럼을 확인하거나 행 합치기를 선택하세요. 원인: {exc.args[0] if isinstance(exc, KeyError) and exc.args else exc}"
                 ) from exc
 
         self._emit_progress(progress_callback, 84, "결과표 정리 중")
@@ -565,27 +573,298 @@ class ConsolidationEngine:
             resolved.append(matched)
         return tuple(resolved)
 
-    def _annotate_column_merge_issues(
+    def _total_row_issues(self, result: pd.DataFrame) -> list[ValidationIssue]:
+        """제출 파일에 있던 합계 줄. 지우지 않고 알린다. 합친 표에서 다시 더하면 두 번 들어간다."""
+        totals = result[total_row_mask(self._drop_tracking_columns(result))]
+        return [
+            ValidationIssue(
+                issue_type="total_rows_included",
+                message=f"원본에 있던 합계 줄 {len(rows)}개가 함께 들어갔습니다. 합친 표에서 다시 더하면 두 번 계산됩니다.",
+                file_name=str(file_name),
+                sheet_name=str(sheet_name),
+                row_number=int(rows[SOURCE_ROW].min()),
+                details={"result_indices": [int(index) for index in rows.index]},
+            )
+            for (file_name, sheet_name), rows in totals.groupby([SOURCE_FILE, SOURCE_SHEET], sort=False)
+        ]
+
+    def _repeated_key_issues(self, result: pd.DataFrame, key_columns: list[str]) -> list[ValidationIssue]:
+        """행 합치기에서 고른 기준열의 값이 여러 행에 나오면 한 줄로 알린다. 달마다 낸 자료면 정상이라 행을 칠하지 않는다."""
+        if not key_columns:
+            return []
+        rows = result[~total_row_mask(self._drop_tracking_columns(result))]
+        keys = build_key_series(rows, tuple(key_columns), "loose_numeric")
+        repeated = keys[(keys != "") & keys.duplicated(keep=False)]
+        if repeated.empty:
+            return []
+        groups = list(repeated.groupby(repeated, sort=False).groups.items())
+
+        def place(index: int) -> str:
+            return f"{result.at[index, SOURCE_FILE]} {result.at[index, SOURCE_ROW]}행"
+
+        examples = "; ".join(
+            f"{key.replace(chr(31), ' / ')}({', '.join(map(place, list(indices)[:EXAMPLE_LIMIT]))}"
+            + (f" 외 {len(indices) - EXAMPLE_LIMIT}행)" if len(indices) > EXAMPLE_LIMIT else ")")
+            for key, indices in groups[:EXAMPLE_LIMIT]
+        )
+        return [
+            ValidationIssue(
+                issue_type="repeated_key",
+                message=f"'{', '.join(key_columns)}' 값이 같은 행이 여러 개인 대상이 {len(groups)}개입니다: {examples}"
+                + (" 등" if len(groups) > EXAMPLE_LIMIT else ""),
+                severity="info",
+                details={"result_columns": key_columns, "result_indices": [int(index) for index in repeated.index], "mark_cells": False},
+            )
+        ]
+
+    def _left_out_sheet_issues(self, sheet: SheetData, file_name: str) -> list[ValidationIssue]:
+        return left_out_issues({"left_out_message": left_out_message(sheet), "file_name": file_name, "sheet_name": sheet.name})
+
+    def _attach_columns(
+        self,
+        merger: MergeEngine,
+        reference: pd.DataFrame,
+        result: pd.DataFrame,
+        key_spec: KeySpec,
+        value_columns: tuple[str, ...],
+        column_suffix: str,
+        attach_different: bool,
+        issues: list[ValidationIssue],
+        file_order: int,
+        file_name: str,
+        places: list[Place],
+        result_places: list[Place],
+        column_places: dict[str, dict[int, Place]],
+    ) -> tuple[pd.DataFrame, dict[str, str]]:
+        """파일 하나의 열을 결과표에 붙인다. 이미 있는 열과 값이 다르면 알리고, attach_different면 그 열도 따로 붙인다.
+
+        붙인 뒤의 결과표와, 값이 달라 더 붙인 열(원래 이름: 결과 이름)을 돌려준다.
+        """
+        matched = merger.match_rows(reference, result, key_spec)
+        shared = self._shared_columns(reference, result, key_spec)
+        differences = {column: self._value_differences(reference[column], result[target], matched) for column, target in shared.items()}
+        extra = [column for column in shared if attach_different and differences[column] and column not in value_columns]
+        chosen = {*value_columns, *extra}
+        ordered = [*value_columns, *extra] if not extra else [column for column in reference.columns if column in chosen]
+        names = merger.output_column_names(ordered, result.columns, column_suffix)
+
+        for column, target in shared.items():
+            origins = column_places.get(target, {})
+            self._add_difference_issues(
+                issues,
+                [(index, origins.get(index, result_places[index]), places[matched[index]], left, right) for index, left, right in differences[column]],
+                target,
+                names.get(column),
+                (file_order, file_name),
+            )
+        self._add_leading_zero_issue(issues, reference, result, key_spec, matched, places, result_places)
+
+        merged = merger.merge_lookup(
+            reference,
+            result,
+            key_spec,
+            ordered,
+            output_suffix=column_suffix,
+            include_unmatched_reference=True,
+            # 기준열을 직접 고르면 이 파일의 열을 모두 따로 붙이므로 채울 칸이 없다.
+            shared_columns={column: target for column, target in shared.items() if column not in value_columns},
+        )
+        attached_places = {index: places[row] for index, row in matched.items()}
+        column_places.update({name: attached_places for name in names.values()})
+        self._add_column_merge_issues(issues, merged.issues, file_order, file_name, places, result_places, result, key_spec)
+        return merged.result_frame, {column: names[column] for column in extra}
+
+    def _shared_columns(self, reference: pd.DataFrame, result: pd.DataFrame, key_spec: KeySpec) -> dict[str, str]:
+        """두 표에 모두 있는 열(붙일 파일의 이름: 결과표의 이름). 기준열과 파일마다 새로 매기는 번호는 뺀다."""
+        keys = {*key_spec.target_columns()}
+        by_title: dict[str, str] = {}
+        for column in result.columns:
+            if column not in keys:
+                by_title.setdefault(normalize_header(column), column)
+        shared: dict[str, str] = {}
+        for column in reference.columns:
+            target = column if column in result.columns and column not in keys else by_title.get(normalize_header(column))
+            if target is None or column in key_spec.reference_key_columns or target in shared.values():
+                continue
+            if not (counts_rows(column, reference[column]) and counts_rows(target, result[target])):
+                shared[column] = target
+        return shared
+
+    def _value_differences(
+        self, reference_values: pd.Series, result_values: pd.Series, matched: dict[int, int]
+    ) -> list[tuple[int, object, object]]:
+        """짝이 맞은 행 가운데 값이 다른 것(결과 행, 있던 값, 붙일 파일의 값). 붙일 파일이 빈칸이면 잃는 값이 없어 뺀다."""
+        found = []
+        lefts, rights = result_values.tolist(), reference_values.tolist()
+        for index, row in matched.items():
+            left, right = lefts[index], rights[row]
+            if is_blank(right) or (not is_blank(left) and normalize_key_value(left) == normalize_key_value(right)):
+                continue
+            if is_blank(left) or not only_notation_differs(left, right):
+                found.append((index, left, right))
+        return found
+
+    def _add_difference_issues(
         self,
         issues: list[ValidationIssue],
-        file_name: str,
-        sheet_name: str,
+        differences: list[tuple[int, Place, Place, object, object]],
+        column: str,
+        attached_name: str | None,
+        file: tuple[int, str],
+    ) -> None:
+        columns = [column, attached_name] if attached_name else [column]
+        where = f"결과에는 앞의 값을 두고, 뒤의 값은 '{attached_name}' 열에 넣었습니다." if attached_name else "결과에는 앞의 값만 있습니다."
+        blank_where = f"결과의 '{column}' 열은 빈칸으로 두고 값은 '{attached_name}' 열에 넣었습니다." if attached_name else "결과에도 빈칸으로 두었습니다."
+        blanks = [item for item in differences if is_blank(item[3])]
+        filled = [item for item in differences if not is_blank(item[3])]
+
+        def add(message: str, items: list[tuple[int, Place, Place, object, object]]) -> None:
+            file_name, sheet_name, row_number = items[0][1]
+            issues.append(
+                ValidationIssue(
+                    issue_type="shared_value_differs",
+                    message=message,
+                    file_name=file_name,
+                    sheet_name=sheet_name,
+                    row_number=row_number,
+                    details={"result_columns": columns, "result_indices": [item[0] for item in items], "difference_count": len(items)},
+                )
+            )
+
+        def pair(item: tuple[int, Place, Place, object, object]) -> str:
+            _index, (left_file, _s, left_row), (right_file, _t, right_row), left, right = item
+            left_text = "빈칸" if is_blank(left) else f"'{display_value(left)}'"
+            return f"{left_file} {left_row}행은 {left_text}, {right_file} {right_row}행은 '{display_value(right)}'"
+
+        # 열을 따로 붙이지 않았으면 결과표에서 견줄 수 없으므로 줄이지 않는다.
+        limit = VALUE_DIFFERENCE_LIMIT if attached_name else len(filled)
+        for item in filled[:limit]:
+            add(f"{pair(item)}입니다. {where}", [item])
+        if filled[limit:]:
+            add(
+                f"그 밖에 {len(filled) - limit}행도 {file[0]}번째 파일({file[1]})의 값이 다릅니다. "
+                f"결과 시트에서 '{column}' 열과 '{attached_name}' 열을 견줘 보세요.",
+                filled[limit:],
+            )
+        if blanks:
+            examples = "; ".join(pair(item) for item in blanks[:EXAMPLE_LIMIT])
+            more = f" 등 {len(blanks)}행" if len(blanks) > EXAMPLE_LIMIT else ""
+            add(f"앞 파일에는 빈칸인데 {file[0]}번째 파일({file[1]})에는 값이 있습니다: {examples}{more}. {blank_where}", blanks)
+
+    def _add_leading_zero_issue(
+        self,
+        issues: list[ValidationIssue],
+        reference: pd.DataFrame,
+        result: pd.DataFrame,
+        key_spec: KeySpec,
+        matched: dict[int, int],
+        places: list[Place],
+        result_places: list[Place],
+    ) -> None:
+        """'00123'과 123을 같은 사람으로 보고 맞췄으면 알린다. 숫자로 저장하다 0이 빠진 것인지 다른 번호인지는 담당자만 안다."""
+        if key_spec.normalization != "loose_numeric":
+            return
+        left = build_key_series(result, key_spec.target_columns())
+        right = build_key_series(reference, key_spec.reference_key_columns)
+        found = [(index, row) for index, row in matched.items() if left[index] != right[row]]
+        if not found:
+            return
+
+        def text(place: Place, key: str) -> str:
+            return f"{place[0]} {place[2]}행 '{key.replace(chr(31), ' / ')}'"
+
+        examples = "; ".join(
+            f"{text(result_places[index], left[index])}, {text(places[row], right[row])}" for index, row in found[:EXAMPLE_LIMIT]
+        )
+        file_name, sheet_name, row_number = result_places[found[0][0]]
+        issues.append(
+            ValidationIssue(
+                issue_type="leading_zero_matched",
+                message=f"앞자리 0만 다른 기준값 {len(found)}개를 같은 값으로 보고 맞췄습니다: {examples}" + (" 등" if len(found) > EXAMPLE_LIMIT else ""),
+                severity="info",
+                file_name=file_name,
+                sheet_name=sheet_name,
+                row_number=row_number,
+                details={
+                    "result_columns": list(key_spec.target_columns()),
+                    "result_indices": [index for index, _row in found],
+                    "mark_cells": False,
+                },
+            )
+        )
+
+    def _add_column_merge_issues(
+        self,
+        issues: list[ValidationIssue],
+        found: list[ValidationIssue],
         file_order: int,
-    ) -> list[ValidationIssue]:
+        file_name: str,
+        places: list[Place],
+        result_places: list[Place],
+        result: pd.DataFrame,
+        key_spec: KeySpec,
+    ) -> None:
+        """문제가 있는 행이 어느 파일의 몇 행인지 적어 issues에 더한다. 결과표에 새로 붙은 행의 위치는 result_places에 잇는다."""
         file_label = f"{file_order}번째 파일({file_name})"
-        annotated: list[ValidationIssue] = []
-        for issue in issues:
-            updates = {"file_name": file_name, "sheet_name": sheet_name}
-            if issue.issue_type == "match_failed":
+        known_duplicates = {
+            (issue.file_name, issue.sheet_name, issue.row_number) for issue in issues if issue.issue_type == "target_duplicate_key"
+        }
+        repeated = any(issue.issue_type == "target_duplicate_key" for issue in found)
+        keys = build_key_series(result, key_spec.target_columns()).tolist() if repeated else []
+        same_key_texts: dict[int, str] = {}  # 같은 기준값의 행마다 되풀이해 만들지 않는다.
+        for issue in found:
+            reference_index = issue.details.get("reference_index")
+            if reference_index is None:
+                place = result_places[issue.details["result_indices"][0]]
+            else:
+                place = places[reference_index]
+                result_places.append(place)
+            if issue.issue_type == "target_duplicate_key" and place in known_duplicates:
+                continue  # 붙이는 파일마다 같은 말을 되풀이하지 않는다.
+            updates = dict(zip(("file_name", "sheet_name", "row_number"), place))
+            if issue.issue_type == "target_duplicate_key":
+                first = issue.details["same_key_indices"][0]
+                if first not in same_key_texts:
+                    same_key_texts[first] = self._same_key_text(issue, keys, result_places)
+                updates["message"] = (
+                    f"같은 기준값이 여러 행에 있습니다({same_key_texts[first]}). "
+                    "붙일 값이 있으면 각 행에 똑같이 들어갑니다."
+                )
+            elif issue.issue_type == "key_separator_differs":
+                ours, theirs = issue.details["key_texts"]
+                twin_file, _sheet, twin_row = places[issue.details["twin_index"]]
+                updates["message"] = (
+                    f"이 행의 '{ours}', {twin_file} {twin_row}행의 '{theirs}': 공백이나 하이픈, 대소문자만 다릅니다. "
+                    "짝을 짓지 않고 두 행으로 남겼습니다."
+                )
+            elif issue.issue_type == "missing_required_key":
+                updates["message"] = f"기준값이 비어 있어 {file_label}에서 짝을 찾지 않았습니다."
+            elif issue.issue_type == "match_failed":
                 updates["message"] = f"{file_label}에 해당 기준값이 없습니다."
             elif issue.issue_type == "reference_only_unmatched":
                 updates["message"] = f"{file_label}에만 있는 기준값입니다. 다른 파일에는 없으니 확인하세요."
+            elif issue.issue_type == "reference_duplicate_added":
+                updates["message"] = f"{file_label}에 같은 기준값이 여러 건이라 짝을 정하지 못하고 행만 추가했습니다."
+            elif issue.issue_type == "reference_blank_key":
+                updates["message"] = f"{file_label}에서 기준값이 비어 있는 행입니다. 짝을 찾지 못해 행만 추가했습니다."
             elif issue.issue_type == "format_mismatch":
                 updates["message"] = f"{file_label}의 기준값과 표시 형식이 달라 매칭에 실패했습니다."
             elif issue.issue_type == "reference_duplicate_key_blocked":
                 updates["message"] = f"{file_label}에 같은 기준값이 여러 건 있어 자동 병합하지 않았습니다."
-            annotated.append(replace(issue, **updates))
-        return annotated
+            issues.append(replace(issue, **updates))
+
+    def _same_key_text(self, issue: ValidationIssue, keys: list[str], result_places: list[Place]) -> str:
+        """기준값이 같은 행들. 앞자리 0처럼 적은 모양이 다르면 값도 적는다."""
+        rows = issue.details["same_key_indices"]
+        shapes = {keys[row] for row in rows}
+        files = {result_places[row][0] for row in rows}
+        parts = [
+            (f"{result_places[row][0]} " if len(files) > 1 else "")
+            + f"{result_places[row][2]}행"
+            + (f" '{keys[row].replace(chr(31), ' / ')}'" if len(shapes) > 1 else "")
+            for row in rows[:EXAMPLE_LIMIT]
+        ]
+        return ", ".join(parts) + (f" 외 {len(rows) - EXAMPLE_LIMIT}행" if len(rows) > EXAMPLE_LIMIT else "")
 
     def _one_sided_column_issues(
         self,
@@ -593,14 +872,14 @@ class ConsolidationEngine:
         produced_columns_by_file: dict[str, set[str]],
         sheet_by_file: dict[str, str],
     ) -> list[ValidationIssue]:
-        if result.empty or len(produced_columns_by_file) < 2 or "원본 파일명" not in result.columns:
+        if result.empty or len(produced_columns_by_file) < 2 or SOURCE_FILE not in result.columns:
             return []
         all_columns: set[str] = set()
         for columns in produced_columns_by_file.values():
             all_columns.update(columns)
 
         issues: list[ValidationIssue] = []
-        file_series = result["원본 파일명"].astype(str)
+        file_series = result[SOURCE_FILE].astype(str)
         for file_name, produced_columns in produced_columns_by_file.items():
             indices = [int(index) for index in result.index[file_series == file_name]]
             if not indices:
@@ -620,7 +899,7 @@ class ConsolidationEngine:
         return issues
 
     def _drop_tracking_columns(self, frame: pd.DataFrame) -> pd.DataFrame:
-        tracking_columns = ["원본 파일명", "원본 시트명", "원본 행 번호"]
+        tracking_columns = [SOURCE_FILE, SOURCE_SHEET, SOURCE_ROW]
         return frame.drop(columns=[column for column in tracking_columns if column in frame.columns])
 
     def _attach_result_indices(
@@ -630,12 +909,13 @@ class ConsolidationEngine:
     ) -> list[ValidationIssue]:
         if result.empty:
             return issues
+        find_indices = self._tracking_index(result)
         annotated: list[ValidationIssue] = []
         for issue in issues:
             if isinstance(issue.details, dict) and "result_indices" in issue.details:
                 annotated.append(issue)
                 continue
-            indices = self._matching_tracking_indices(result, issue)
+            indices = find_indices(issue)
             if not indices:
                 annotated.append(issue)
                 continue
@@ -644,23 +924,35 @@ class ConsolidationEngine:
             annotated.append(replace(issue, details=details))
         return annotated
 
-    def _matching_tracking_indices(self, result: pd.DataFrame, issue: ValidationIssue) -> list[int]:
-        if issue.row_number is None:
-            return []
-        mask = pd.Series(True, index=result.index)
-        matched = False
-        if "원본 행 번호" in result.columns:
-            mask &= result["원본 행 번호"].astype(str) == str(issue.row_number)
-            matched = True
-        if issue.file_name and "원본 파일명" in result.columns:
-            mask &= result["원본 파일명"].astype(str) == str(issue.file_name)
-            matched = True
-        if issue.sheet_name and "원본 시트명" in result.columns:
-            mask &= result["원본 시트명"].astype(str) == str(issue.sheet_name)
-            matched = True
-        if not matched:
-            return []
-        return [int(index) for index in result.index[mask]]
+    def _tracking_index(self, result: pd.DataFrame) -> Callable[[ValidationIssue], list[int]]:
+        """오류마다 결과 전체를 훑지 않도록 원본 위치별 결과 행 번호를 처음 한 번만 정리한다."""
+        fields = [
+            (column, attribute)
+            for column, attribute in (
+                (SOURCE_ROW, "row_number"),
+                (SOURCE_FILE, "file_name"),
+                (SOURCE_SHEET, "sheet_name"),
+            )
+            if column in result.columns
+        ]
+        texts = {column: result[column].astype(str).tolist() for column, _attribute in fields}
+        indexes: dict[tuple[str, ...], dict[tuple[str, ...], list[int]]] = {}
+
+        def find(issue: ValidationIssue) -> list[int]:
+            if issue.row_number is None:
+                return []
+            wanted = {column: getattr(issue, attribute) for column, attribute in fields}
+            columns = tuple(column for column in wanted if column == SOURCE_ROW or wanted[column])
+            if not columns:
+                return []
+            if columns not in indexes:
+                positions: dict[tuple[str, ...], list[int]] = {}
+                for index, key in zip(result.index, zip(*(texts[column] for column in columns))):
+                    positions.setdefault(key, []).append(int(index))
+                indexes[columns] = positions
+            return list(indexes[columns].get(tuple(str(wanted[column]) for column in columns), []))
+
+        return find
 
     def _append_columns_by_position(
         self,

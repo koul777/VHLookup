@@ -15,17 +15,22 @@ from vhlookup_core import (
     template_catalog_frame,
 )
 from vhlookup_core.consolidation import ConsolidationEngine
+from vhlookup_core.excel_output import is_source_file
 from vhlookup_core.horizontal import HorizontalTableEngine
 from vhlookup_core.inspection import InspectionEngine
 from vhlookup_core.inspection_report import InspectionReportWriter
 from vhlookup_core.merge import MergeEngine
-from vhlookup_core.models import JobResult
+from vhlookup_core.models import JobResult, ValidationIssue
 from vhlookup_core.reconciliation import ReconciliationEngine
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    sources = [value for name in ("path", "folder", "file", "reference", "target") if (value := getattr(args, name, ""))]
+    sources += [file for source in sources if Path(source).is_dir() for file in Path(source).rglob("*") if file.is_file()]
+    if args.out and is_source_file(args.out, sources):
+        parser.error(f"원본 파일에는 저장하지 않습니다: {args.out}. --out에 다른 파일 이름을 적으세요.")
     args.handler(args)
     return 0
 
@@ -114,9 +119,21 @@ def run_consolidate(args: argparse.Namespace) -> None:
     print_result(args.out, result)
 
 
+def check_columns(option: str, value: str, frame, path: str) -> None:
+    """직접 적은 열 이름이 파일에 없으면 다른 열로 바꾸지 않고 멈춘다."""
+    missing = [column for column in split_columns(value) if column not in frame.columns]
+    if missing:
+        build_parser().error(
+            f"{option}에 적은 열이 {Path(path).name}에 없습니다: {', '.join(missing)}. 있는 열: {', '.join(map(str, frame.columns))}"
+        )
+
+
 def run_lookup(args: argparse.Namespace) -> None:
     reference = load_table(Path(args.reference))
     target = load_table(Path(args.target))
+    check_columns("--key", args.key, reference, args.reference)
+    check_columns("--target-key", args.target_key, target, args.target)
+    check_columns("--values", args.values, reference, args.reference)
     template = get_template(args.template) if args.template else None
     preferred_key = tuple(split_columns(args.key) or (template.key_columns if template else ()))
     preferred_target_key = tuple(split_columns(args.target_key) or (template.target_key_columns if template else ()))
@@ -137,6 +154,8 @@ def run_lookup(args: argparse.Namespace) -> None:
 def run_reconcile(args: argparse.Namespace) -> None:
     reference = load_table(Path(args.reference))
     target = load_table(Path(args.target))
+    check_columns("--key", args.key, reference, args.reference)
+    check_columns("--target-key", args.target_key, target, args.target)
     template = get_template(args.template) if args.template else None
     preferred_key = tuple(split_columns(args.key) or (template.key_columns if template else ()))
     preferred_target_key = tuple(split_columns(args.target_key) or (template.target_key_columns if template else ()))
@@ -190,6 +209,7 @@ def load_table(path: Path):
 
 def attach_auto_summary(result: JobResult, plan, workflow: str) -> JobResult:
     result.mapping_records.extend(plan.evidence_rows)
+    result.issues.extend(ValidationIssue(issue_type="auto_key_warning", message=warning, severity="warning") for warning in plan.warnings)
     result.summary["workflow"] = workflow
     result.summary["auto_key_columns"] = " + ".join(plan.key_spec.reference_key_columns)
     result.summary["auto_target_key_columns"] = " + ".join(plan.key_spec.target_columns())

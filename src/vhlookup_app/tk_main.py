@@ -5,6 +5,7 @@ import queue
 import sys
 import threading
 import traceback
+from collections.abc import Sequence
 from numbers import Integral, Real
 from datetime import datetime
 from pathlib import Path
@@ -24,6 +25,7 @@ from vhlookup_core import (
     HeaderDetector,
     KeySpec,
     OrganizationOrderSorter,
+    PivotWorkbookResult,
     PrivacyMaskingEngine,
     ReportWriter,
     SheetDetector,
@@ -33,18 +35,30 @@ from vhlookup_core import (
     template_catalog_frame,
     template_usage_frame,
 )
+from vhlookup_core.excel_output import is_source_file
 from vhlookup_core.horizontal import HorizontalTableEngine
 from vhlookup_core.merge import MergeEngine
 from vhlookup_core.keys import review_key_pair
+from vhlookup_core.loader import file_labels
+from vhlookup_core.mapper import value_kind
 from vhlookup_core.models import JobResult
 from vhlookup_core.reconciliation import ReconciliationEngine
 from vhlookup_core.settings import SettingsStore
+from vhlookup_core.sheet import left_out_message
 from vhlookup_core.workbook_diff import write_batch_diffs
 
 
 APP_TITLE = APP_DISPLAY_NAME
 PREVIEW_LOAD_ROW_LIMIT = 250
 WIDTH_SCAN_ROW_LIMIT = 200
+
+
+def shows_thousands(column: object, number: float) -> bool:
+    """미리보기에서 천 단위 쉼표를 찍을 열인지. 사번 20230015나 연도 2026에 쉼표를 찍으면 다른 값으로 보인다."""
+    name, kind = str(column).strip(), value_kind(column)
+    if kind in {"금액", "인원", "건수", "일수", "점수"} or name[:1].isdigit():  # "1월" 열에는 금액이 든다.
+        return True
+    return kind is None and abs(number) >= 10_000 and not name.endswith("번")
 
 
 class JobCancelled(Exception):
@@ -62,14 +76,71 @@ def resource_path(relative_path: str) -> Path:
     return base / relative_path
 
 
-def load_table(path: Path, max_rows: int | None = None):
+def load_table(path: Path, max_rows: int | None = None, notices: list[str] | None = None):
+    """파일의 표 하나를 읽는다. notices를 주면 넣지 않은 시트가 있을 때 알리는 말을 더한다."""
     loader = ExcelLoader()
     header_detector = HeaderDetector()
     sheet_detector = SheetDetector(header_detector)
     source = loader.load(path, max_rows=max_rows)
     sheet = sheet_detector.select(source)
+    if notices is not None and sheet.left_out_sheets:
+        notices.append(left_out_message(sheet, Path(path).name))
     detection = header_detector.detect(sheet)
     return header_detector.apply(sheet, detection)
+
+
+def error_text(exc: Exception) -> str:
+    """오류 창에 보일 말. 다른 프로그램이 잡고 있는 파일이면 할 일을 알려 준다."""
+    if isinstance(exc, PermissionError):
+        name = f"파일을 읽거나 저장하지 못했습니다: {Path(exc.filename).name}. " if exc.filename else "파일을 읽거나 저장하지 못했습니다. "
+        return name + "엑셀에서 열려 있으면 닫고, 읽기 전용이면 다른 이름으로 저장하세요."
+    # KeyError는 str()로 바꾸면 문장이 따옴표에 싸인다.
+    return str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
+
+
+def skipped_file_notices(result: JobResult) -> list[str]:
+    """합친 결과에 들어가지 않은 파일과 시트를 알리는 말. 없으면 빈 목록."""
+    lines: list[str] = []
+    for issue_type, title in (
+        ("file_processing_failed", f"파일 {result.summary.get('file_count', 0)}개 가운데 {{count}}개가 결과에서 빠졌습니다."),
+        ("sheet_left_out", "파일 {count}개는 시트 하나만 넣었습니다."),
+        ("total_rows_included", "파일 {count}개에 있던 합계 줄이 함께 들어갔습니다."),
+    ):
+        found = [issue for issue in result.issues if issue.issue_type == issue_type]
+        if not found:
+            continue
+        lines.append(title.format(count=len(found)))
+        lines += [f"- {issue.file_name}: {issue.message}" for issue in found[:5]]
+        if len(found) > 5:
+            lines.append(f"- 그 밖에 {len(found) - 5}개는 결과 파일의 확인사항 시트에 있습니다.")
+    counts: dict[str, int] = {}
+    for issue in result.issues:
+        if issue.issue_type == "shared_value_differs":
+            column = issue.details["result_columns"][0]
+            counts[column] = counts.get(column, 0) + issue.details["difference_count"]
+    if counts:
+        listed = ", ".join(f"'{column}' {count}행" for column, count in counts.items())
+        lines.append(f"두 파일에 함께 있는 열인데 값이 서로 다른 행이 있습니다: {listed}. 어느 값이 맞는지 확인사항 시트를 보고 정하세요.")
+    twins = sum(issue.issue_type == "key_separator_differs" for issue in result.issues)
+    if twins:
+        lines.append(f"공백이나 하이픈, 대소문자만 달라 짝을 짓지 못한 기준값이 {twins}개 있습니다. 확인사항 시트에 두 파일의 행 번호가 있습니다.")
+    return lines
+
+
+def pivot_notices(result: PivotWorkbookResult) -> list[str]:
+    """피벗 계산에서 뺀 행을 알리는 말. 없으면 빈 목록."""
+    lines: list[str] = []
+    if result.total_row_count:
+        lines.append(
+            f"원본에 있던 합계 행 {result.total_row_count}개는 두 번 더해지지 않게 빼고 계산했습니다. "
+            "확인사항 시트에서 원본의 합계와 맞는지 확인하세요."
+        )
+    if result.invalid_value_count:
+        lines.append(
+            f"숫자로 읽지 못한 {result.invalid_value_count}행은 빼고 계산했습니다. "
+            "확인사항 시트에 적힌 값을 원본에서 고친 뒤 다시 만드세요."
+        )
+    return lines
 
 
 def attach_auto_summary(result: JobResult, plan, workflow: str) -> JobResult:
@@ -399,7 +470,7 @@ class LocalApp:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         return self.output_dir / f"{base_name}_{stamp}.xlsx"
 
-    def _ask_save_path_or_none(self, title: str, base_name: str) -> Path | None:
+    def _ask_save_path_or_none(self, title: str, base_name: str, sources: Sequence[Path] = ()) -> Path | None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         selected = filedialog.asksaveasfilename(
             title=title,
@@ -412,7 +483,21 @@ class LocalApp:
             return None
         output = Path(selected)
         if output.suffix.lower() != ".xlsx":
-            output = output.with_suffix(".xlsx")
+            # "2026.12 급여"는 점 뒤를 확장자로 보고 자르지 않는다.
+            stem = output.stem if output.suffix.lower() in {".csv", ".xls", ".xlsm"} else output.name
+            output = output.with_name(f"{stem}.xlsx")
+            # 저장 창은 입력한 이름만 확인했으므로 바뀐 이름은 여기서 묻는다.
+            if (
+                output.exists()
+                and not is_source_file(output, sources)
+                and not messagebox.askyesno(APP_TITLE, f"{output.name} 파일이 이미 있습니다. 덮어쓸까요?")
+            ):
+                return None
+        if is_source_file(output, sources):
+            messagebox.showwarning(
+                APP_TITLE, f"{output.name}은(는) 지금 작업하는 원본 파일입니다.\n결과를 저장할 다른 파일 이름을 지정하세요."
+            )
+            return LocalApp._ask_save_path_or_none(self, title, base_name, sources)
         return output
 
     def _ask_folder_or_none(self, title: str) -> Path | None:
@@ -440,26 +525,30 @@ class LocalApp:
         if not file_path:
             return
 
-        engine = PrivacyMaskingEngine()
-        try:
-            preview_table, _metadata = engine.load_table(file_path, max_rows=PREVIEW_LOAD_ROW_LIMIT)
-            detected = engine.detect_maskable_columns(preview_table)
-        except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"파일을 읽을 수 없습니다.\n{exc}")
-            return
+        # 앞부분만 보고 고르면 뒤쪽 행에만 있는 연락처를 놓친다. 전체를 읽어 찾는다.
+        def find_columns(progress):
+            engine = PrivacyMaskingEngine()
+            progress(10, "원본 파일 읽는 중")
+            table, _metadata = engine.load_table(file_path)
+            progress(60, "개인정보가 든 컬럼 찾는 중")
+            return [str(column) for column in table.columns], engine.detect_maskable_columns(table)
 
-        selected_columns = self._choose_mask_columns_dialog(
-            [str(column) for column in preview_table.columns],
-            detected,
+        self._run_with_progress(
+            "개인정보 컬럼 찾기", find_columns, on_done=lambda found: self._mask_chosen_columns(file_path, *found)
         )
+
+    def _mask_chosen_columns(self, file_path: Path, columns: list[str], detected: dict[str, list[str]]) -> None:
+        selected_columns = self._choose_mask_columns_dialog(columns, detected)
         if selected_columns is None:
             return
         if not selected_columns:
             messagebox.showwarning(APP_TITLE, "마스킹할 컬럼을 1개 이상 체크해주세요.")
             return
-        output = self._ask_save_path_or_none("마스킹 결과를 저장할 위치를 선택하세요", "개인정보_마스킹결과")
+        output = self._ask_save_path_or_none("마스킹 결과를 저장할 위치를 선택하세요", "개인정보_마스킹결과", (file_path,))
         if not output:
             return
+
+        notices: list[str] = []
 
         def job(progress):
             PrivacyMaskingEngine().write_xlsx(
@@ -467,10 +556,11 @@ class LocalApp:
                 output,
                 selected_columns=selected_columns,
                 progress_callback=progress,
+                notices=notices,
             )
             return [output]
 
-        self._run_with_progress("개인정보 마스킹", job, open_path=output.parent)
+        self._run_with_progress("개인정보 마스킹", job, open_path=output.parent, notices=notices)
 
     def _choose_mask_columns_dialog(
         self,
@@ -552,7 +642,7 @@ class LocalApp:
             table, _metadata = tools.load_table(file_path, max_rows=PREVIEW_LOAD_ROW_LIMIT)
             inferred_column = tools.infer_split_column(table)
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, str(exc))
+            messagebox.showerror(APP_TITLE, error_text(exc))
             return
 
         selected_column = self._choose_column_dialog(
@@ -563,16 +653,20 @@ class LocalApp:
         )
         if not selected_column:
             return
-        output = self._ask_save_path_or_none("분류별 시트 결과를 저장할 위치를 선택하세요", "분류별_시트나누기")
+        output = self._ask_save_path_or_none("분류별 시트 결과를 저장할 위치를 선택하세요", "분류별_시트나누기", (file_path,))
         if not output:
             return
 
+        notices: list[str] = []
+
         def job(progress):
             split_result = tools.write_split_workbook(file_path, output, selected_column, progress_callback=progress)
+            if split_result.left_out_message:
+                notices.append(split_result.left_out_message)
             progress(100, f"{split_result.sheet_count}개 시트 생성 완료")
             return [output]
 
-        self._run_with_progress("분류별 시트 나누기", job, open_path=output.parent)
+        self._run_with_progress("분류별 시트 나누기", job, open_path=output.parent, notices=notices)
 
     def quick_merge_sheets(self) -> None:
         file_path = self._ask_file_or_none("시트를 합칠 엑셀 파일을 선택하세요")
@@ -583,7 +677,7 @@ class LocalApp:
         try:
             sheet_names = list(tools.list_sheet_names(file_path))
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"파일의 시트 목록을 읽을 수 없습니다.\n{exc}")
+            messagebox.showerror(APP_TITLE, f"파일의 시트 목록을 읽을 수 없습니다.\n{error_text(exc)}")
             return
         if len(sheet_names) < 2:
             messagebox.showwarning(APP_TITLE, "시트 합치기는 시트가 2개 이상인 엑셀 파일에서 사용할 수 있습니다.")
@@ -597,9 +691,10 @@ class LocalApp:
         )
         if not selected_sheets:
             return
-        output = self._ask_save_path_or_none("시트 합치기 결과를 저장할 위치를 선택하세요", "시트합치기_결과")
+        output = self._ask_save_path_or_none("시트 합치기 결과를 저장할 위치를 선택하세요", "시트합치기_결과", (file_path,))
         if not output:
             return
+        notices: list[str] = []
 
         def job(progress):
             result = tools.write_merged_sheets_workbook(
@@ -609,9 +704,14 @@ class LocalApp:
                 progress_callback=progress,
             )
             progress(100, f"{len(result.sheet_names)}개 시트, {result.row_count}행 합치기 완료")
+            if result.total_row_count:
+                notices.append(
+                    f"원본에 있던 합계 줄 {result.total_row_count}개가 함께 들어갔습니다. "
+                    "합친 표에서 다시 더할 때는 빼세요. 어느 시트인지는 확인사항 시트에 있습니다."
+                )
             return [output]
 
-        self._run_with_progress("여러 시트 합치기", job, open_path=output.parent)
+        self._run_with_progress("여러 시트 합치기", job, open_path=output.parent, notices=notices)
 
     def _choose_sheets_dialog(
         self,
@@ -731,14 +831,14 @@ class LocalApp:
             tree.heading(column, text=column)
             tree.column(column, width=120, minwidth=80, stretch=True)
         for _, row in preview.iterrows():
-            tree.insert(END, values=[self._format_preview_value(value) for value in row.tolist()])
+            tree.insert(END, values=[self._format_preview_value(value, column) for column, value in row.items()])
 
     def _write_preview_text(self, widget: Text, frame: pd.DataFrame, limit: int = 10) -> None:
         preview = frame.head(limit).copy()
         if preview.empty:
             body = "미리볼 데이터가 없습니다."
         else:
-            display_preview = preview.apply(lambda column: column.map(self._format_preview_value))
+            display_preview = preview.apply(lambda column: column.map(lambda value: self._format_preview_value(value, column.name)))
             body = display_preview.to_string(index=False, max_rows=limit, max_cols=20)
         header = f"미리보기: 총 {len(frame)}행, {len(frame.columns)}열 중 앞 {min(len(frame), limit)}행 표시\n"
         widget.configure(state="normal")
@@ -749,17 +849,16 @@ class LocalApp:
         widget.configure(state="disabled")
         widget.see("1.0")
 
-    def _format_preview_value(self, value: object) -> str:
+    def _format_preview_value(self, value: object, column: object = "") -> str:
         if pd.isna(value):
             return ""
-        if isinstance(value, Real) and not isinstance(value, (bool, Integral)):
-            rounded = round(float(value), 2)
-            if rounded.is_integer():
-                return f"{int(rounded):,}"
-            return f"{rounded:,.2f}".rstrip("0").rstrip(".")
-        if isinstance(value, Integral) and not isinstance(value, bool):
-            return f"{int(value):,}"
-        return str(value)
+        if isinstance(value, bool) or not isinstance(value, Real):
+            return str(value)
+        number = int(value) if isinstance(value, Integral) else round(float(value), 2)
+        comma = "," if shows_thousands(column, number) else ""
+        if isinstance(number, int) or number.is_integer():
+            return f"{int(number):{comma}}"
+        return f"{number:{comma}.2f}".rstrip("0").rstrip(".")
 
     def _scrollable_frame(self, parent) -> tuple[ttk.Frame, Canvas]:
         canvas = Canvas(parent, highlightthickness=0)
@@ -810,6 +909,7 @@ class LocalApp:
             return None
         tables = preview_load["tables"]
 
+        labels = file_labels(files)
         base_columns = [str(column) for column in tables[0][1].columns]
         engine = ConsolidationEngine()
         variables: dict[tuple[str, str], StringVar] = {}
@@ -827,15 +927,20 @@ class LocalApp:
             anchor="w", pady=(0, 8)
         )
 
-        preview_tree = ttk.Treeview(frame, height=8)
-        preview_tree.pack(fill="both", expand=True)
+        preview_box = ttk.Frame(frame)
+        preview_box.pack(fill="both", expand=True)
+        preview_tree = ttk.Treeview(preview_box, height=8)
+        preview_scroll = ttk.Scrollbar(preview_box, orient="vertical", command=preview_tree.yview)
+        preview_scroll.pack(side="right", fill="y")
+        preview_tree.pack(side="left", fill="both", expand=True)
+        preview_tree.configure(yscrollcommand=preview_scroll.set)
 
         notebook = ttk.Notebook(frame)
         notebook.pack(fill="both", expand=True, pady=(10, 0))
 
         for file, table in tables:
             tab = ttk.Frame(notebook)
-            notebook.add(tab, text=file.name[:24])
+            notebook.add(tab, text=labels[file][:24])
             inner, _canvas = self._scrollable_frame(tab)
             source_columns = [str(column) for column in table.columns]
             auto_mapping = engine.mapper.map_columns(source_columns, base_columns).target_to_source
@@ -864,16 +969,18 @@ class LocalApp:
             rows = []
             for file, table in tables:
                 file_mapping = mappings.get(str(file.resolve()), {})
-                for row_number, (_, source_row) in enumerate(table.head(5).iterrows(), start=1):
-                    row = {"원본 파일명": file.name, "미리보기 행": row_number}
+                for row_number, (_, source_row) in enumerate(table.head(5 if len(tables) < 3 else 3).iterrows(), start=1):
+                    row = {"원본 파일명": labels[file], "미리보기 행": row_number}
                     for target_column in base_columns:
                         source_column = file_mapping.get(target_column)
                         row[target_column] = source_row[source_column] if source_column in table.columns else pd.NA
                     rows.append(row)
-            return pd.DataFrame(rows).head(10)
+            return pd.DataFrame(rows)
 
         def refresh_preview() -> None:
-            self._write_preview_tree(preview_tree, preview_frame(), limit=10)
+            # 셋째 파일부터 잘리면 열을 잘못 연결해도 모르고 넘어간다.
+            preview = preview_frame()
+            self._write_preview_tree(preview_tree, preview, limit=len(preview))
 
         def cancel() -> None:
             nonlocal result
@@ -972,6 +1079,7 @@ class LocalApp:
             messagebox.showwarning(APP_TITLE, "열 합치기는 최소 2개 파일이 필요합니다.")
             return None
 
+        labels = file_labels(files)
         base_columns = [str(column) for column in tables[0][1].columns]
         controls: dict[str, dict[str, object]] = {}
         result: dict[str, dict[str, object]] | None = None
@@ -1002,7 +1110,7 @@ class LocalApp:
             value_columns = set(setting.get("value_columns", source_columns[1:]))
 
             tab = ttk.Frame(notebook, padding=10)
-            notebook.add(tab, text=file.name[:24])
+            notebook.add(tab, text=labels[file][:24])
             review_var = StringVar(value="키 점검 중")
             ttk.Label(tab, textvariable=review_var, foreground="#374151", wraplength=860, justify="left").grid(
                 row=3, column=0, columnspan=2, sticky="w", pady=(6, 0)
@@ -1116,7 +1224,7 @@ class LocalApp:
                     ),
                 )
                 if review["match_rate"] < 0.5 or review["duplicate_reference_rows"]:
-                    low_match.append(file.name)
+                    low_match.append(labels[file])
             if low_match and not messagebox.askyesno(
                 APP_TITLE,
                 "미리보기에서 키 일치율이 낮거나 붙일 파일의 키가 중복됩니다.\n"
@@ -1150,7 +1258,7 @@ class LocalApp:
                 max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
             )
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"미리보기를 만들 수 없습니다.\n{exc}")
+            messagebox.showerror(APP_TITLE, f"미리보기를 만들 수 없습니다.\n{error_text(exc)}")
             return None
 
         before_columns = [str(column) for column in before_frame.columns]
@@ -1406,11 +1514,11 @@ class LocalApp:
                 progress_callback=progress_callback,
             )
 
-        def build_preview_payload(progress_callback=None) -> tuple[pd.DataFrame, str | None]:
+        def build_preview_payload(progress_callback=None) -> tuple[pd.DataFrame, str | None, list[str]]:
             if progress_callback is None:
                 progress_callback = lambda _percent, _message: None
             if not files:
-                return pd.DataFrame([{"안내": "파일 올리기를 눌러 합칠 파일을 선택하세요."}]), None
+                return pd.DataFrame([{"안내": "파일 올리기를 눌러 합칠 파일을 선택하세요."}]), None, []
             progress_callback(2, "파일 탑재 미리보기 준비 중")
             mode = effective_merge_mode(scaled_progress(progress_callback, 5, 35))
             preview_progress = scaled_progress(progress_callback, 38, 94)
@@ -1433,9 +1541,10 @@ class LocalApp:
                     progress_callback=preview_progress,
                 )
             progress_callback(96, "미리보기 표 정리 중")
+            skipped = [str(issue.file_name) for issue in result.issues if issue.issue_type == "file_processing_failed"]
             if result.result_frame.empty:
-                return pd.DataFrame([{"안내": "미리볼 데이터가 없습니다.", "확인 필요": len(result.issues)}]), mode
-            return result.result_frame.head(10), mode
+                return pd.DataFrame([{"안내": "미리볼 데이터가 없습니다.", "확인 필요": len(result.issues)}]), mode, skipped
+            return result.result_frame.head(10), mode, skipped
 
         def refresh_preview() -> None:
             if not files:
@@ -1449,16 +1558,19 @@ class LocalApp:
 
             def job(progress):
                 try:
-                    preview, mode = build_preview_payload(progress)
+                    payload = build_preview_payload(progress)
                     progress(100, "미리보기 표시 준비 완료")
-                    return preview, mode
+                    return payload
                 except Exception as exc:
-                    return pd.DataFrame([{"미리보기 오류": str(exc)}]), None
+                    return pd.DataFrame([{"미리보기 오류": error_text(exc)}]), None, []
 
             def apply_preview(payload) -> None:
-                preview, mode = payload
+                preview, mode, skipped = payload
                 if mode:
-                    mode_status.set("자동 선택 결과: 열 합치기" if mode == "columns" else "자동 선택 결과: 행 합치기")
+                    text = "자동 선택 결과: 열 합치기" if mode == "columns" else "자동 선택 결과: 행 합치기"
+                    if skipped:
+                        text += f". 읽지 못한 파일 {len(skipped)}개는 결과에서 빠집니다: {', '.join(skipped[:3])}" + (" 등" if len(skipped) > 3 else "")
+                    mode_status.set(text)
                 else:
                     mode_status.set("자동 선택: 파일을 올리면 행/열 합치기를 추천합니다.")
                 self._write_preview_text(preview_text, preview, limit=10)
@@ -1557,10 +1669,12 @@ class LocalApp:
             output = self._ask_save_path_or_none(
                 "합치기 결과를 저장할 위치를 선택하세요",
                 "파일열합치기_결과" if selected_mode == "columns" else "파일행합치기_결과",
+                selected_files,
             )
             if not output:
                 return
             dialog.destroy()
+            notices: list[str] = []
 
             def job(progress):
                 progress(3, "합치기 작업 준비 중")
@@ -1581,11 +1695,12 @@ class LocalApp:
                     )
                 progress(90, "결과 엑셀 저장 중")
                 ReportWriter().write_xlsx(result, output, mark_result_cells=True, include_privacy_scan=False)
+                notices.extend(skipped_file_notices(result))
                 progress(100, "완료")
                 return [output]
 
             label = "열 방향 파일 합치기" if selected_mode == "columns" else "행 방향 파일 합치기"
-            self._run_with_progress(label, job, open_path=output.parent)
+            self._run_with_progress(label, job, open_path=output.parent, notices=notices)
 
         ttk.Button(run_row, text="미리보기 새로고침", command=refresh_preview).pack(side="left")
         ttk.Button(run_row, text="컬럼 매칭 수정", command=edit_mapping).pack(side="left", padx=(8, 0))
@@ -1695,11 +1810,14 @@ class LocalApp:
             anchor="w", pady=(5, 0)
         )
         preview_summary: dict[str, object] = {}
+        preview_key_columns: tuple[str, ...] = ()
 
         def current_preview_settings() -> dict[str, object]:
             return manual_settings or {"mapping": {}, "key_columns": ()}
 
         def build_preview_frame() -> pd.DataFrame:
+            nonlocal preview_key_columns
+            preview_key_columns = ()
             if not before_file.get() or not after_file.get():
                 return pd.DataFrame([{"안내": "수정 전 파일과 수정 후 파일을 모두 선택하세요."}])
             settings = current_preview_settings()
@@ -1713,6 +1831,7 @@ class LocalApp:
             )
             preview_summary.clear()
             preview_summary.update(result.summary)
+            preview_key_columns = result.key_columns
             if result.summary.get("comparison_warning"):
                 review_status.set("주의: " + str(result.summary["comparison_warning"]))
             else:
@@ -1721,6 +1840,8 @@ class LocalApp:
                     f"키 일치 {result.summary.get('key_match_rate', 0):.0%} · "
                     f"추가 {result.summary['added_row_count']}행 · 누락 {result.summary['missing_row_count']}행"
                 )
+            if result.summary.get("sheet_notice"):
+                review_status.set(f"{review_status.get()}\n{result.summary['sheet_notice']}")
             if result.diff_frame.empty:
                 return pd.DataFrame(
                     [
@@ -1823,10 +1944,13 @@ class LocalApp:
                 parent=dialog,
             ):
                 return
-            output = self._ask_save_path_or_none("전/후 검증 결과를 저장할 위치를 선택하세요", "전후파일_검증결과")
+            output = self._ask_save_path_or_none(
+                "전/후 검증 결과를 저장할 위치를 선택하세요", "전후파일_검증결과", (before_path, after_path)
+            )
             if not output:
                 return
             dialog.destroy()
+            notices: list[str] = []
 
             def job(progress):
                 result = WorkbookDiffEngine().compare_files(
@@ -1836,13 +1960,16 @@ class LocalApp:
                     replace_column_mapping=manual_settings is not None,
                     key_columns=preview_settings["key_columns"],
                     progress_callback=progress,
+                    expected_key_columns=preview_key_columns,
                 )
                 progress(85, "검증 결과 엑셀 저장 중")
                 WorkbookDiffReportWriter().write_xlsx(result, output)
+                if result.summary.get("sheet_notice"):
+                    notices.append(result.summary["sheet_notice"])
                 progress(100, "완료")
                 return [output]
 
-            self._run_with_progress("전/후 파일 검증", job, open_path=output.parent)
+            self._run_with_progress("전/후 파일 검증", job, open_path=output.parent, notices=notices)
 
         def execute_batch() -> None:
             if not batch_pairs:
@@ -1875,6 +2002,7 @@ class LocalApp:
             output_dir = Path(selected_dir)
             pairs = list(batch_pairs)
             dialog.destroy()
+            notices: list[str] = []
 
             def job(progress):
                 return write_batch_diffs(
@@ -1884,9 +2012,10 @@ class LocalApp:
                     replace_column_mapping=manual_settings is not None,
                     key_columns=settings["key_columns"],
                     progress_callback=progress,
+                    notices=notices,
                 )
 
-            self._run_with_progress("전/후 파일 일괄 검증", job, open_path=output_dir)
+            self._run_with_progress("전/후 파일 일괄 검증", job, open_path=output_dir, notices=notices)
 
         ttk.Button(button_row, text="미리보기 새로고침", command=refresh_preview).pack(side="left")
         ttk.Button(button_row, text="컬럼 매칭 수정", command=edit_mapping).pack(side="left", padx=(8, 0))
@@ -2025,14 +2154,17 @@ class LocalApp:
                 return
             selected_file = Path(file_path.get())
             manual_id_columns = split_columns(id_columns_text.get())
-            output = self._ask_save_path_or_none("월별표 목록형 변환 결과를 저장할 위치를 선택하세요", "월별표_목록형변환")
+            output = self._ask_save_path_or_none(
+                "월별표 목록형 변환 결과를 저장할 위치를 선택하세요", "월별표_목록형변환", (selected_file,)
+            )
             if not output:
                 return
             dialog.destroy()
+            notices: list[str] = []
 
             def job(progress):
                 progress(10, "원본 파일 전체 읽는 중")
-                full_table = load_table(selected_file)
+                full_table = load_table(selected_file, notices=notices)
                 engine = HorizontalTableEngine()
                 progress(45, "월/분기 컬럼 자동 감지 중")
                 detection = engine.detect(full_table)
@@ -2061,7 +2193,7 @@ class LocalApp:
                 progress(100, "완료")
                 return [output]
 
-            self._run_with_progress("월별표 목록형 변환", job, open_path=output.parent)
+            self._run_with_progress("월별표 목록형 변환", job, open_path=output.parent, notices=notices)
 
         ttk.Button(file_row, text="파일 선택", command=choose_file).pack(side="left", padx=(8, 0))
 
@@ -2216,7 +2348,7 @@ class LocalApp:
                 defaults = tools.infer_pivot_defaults(table_frame)
             except Exception as exc:
                 if show_error:
-                    messagebox.showerror(APP_TITLE, f"선택한 시트를 읽을 수 없습니다.\n{exc}", parent=dialog)
+                    messagebox.showerror(APP_TITLE, f"선택한 시트를 읽을 수 없습니다.\n{error_text(exc)}", parent=dialog)
                 return False
             columns = [str(column) for column in table_frame.columns]
             loaded_sheet_names = tuple(selected_names)
@@ -2265,7 +2397,7 @@ class LocalApp:
             try:
                 available_sheet_names = list(tools.list_sheet_names(selected))
             except Exception as exc:
-                messagebox.showerror(APP_TITLE, f"파일을 읽을 수 없습니다.\n{exc}")
+                messagebox.showerror(APP_TITLE, f"파일을 읽을 수 없습니다.\n{error_text(exc)}")
                 return
             file_path.set(selected)
             loaded_sheet_names = ()
@@ -2320,13 +2452,16 @@ class LocalApp:
             selected_column = selected_column_value()
             selected_value = selected_value_column()
             selected_aggregation = aggregation.get()
-            output = self._ask_save_path_or_none("피벗 요약표 결과를 저장할 위치를 선택하세요", "피벗요약표_결과")
+            output = self._ask_save_path_or_none(
+                "피벗 요약표 결과를 저장할 위치를 선택하세요", "피벗요약표_결과", (selected_file,)
+            )
             if not output:
                 return
             dialog.destroy()
+            notices: list[str] = []
 
             def job(progress):
-                tools.write_pivot_workbook(
+                result = tools.write_pivot_workbook(
                     selected_file,
                     output,
                     row_column=selected_row,
@@ -2336,9 +2471,10 @@ class LocalApp:
                     progress_callback=progress,
                     sheet_names=selected_sheets,
                 )
+                notices.extend(pivot_notices(result))
                 return [output]
 
-            self._run_with_progress("피벗 요약표 만들기", job, open_path=output.parent)
+            self._run_with_progress("피벗 요약표 만들기", job, open_path=output.parent, notices=notices)
 
         ttk.Button(button_row, text="미리보기 새로고침", command=refresh_preview).pack(side="left")
         ttk.Button(button_row, text="취소", command=cancel).pack(side="right")
@@ -2514,7 +2650,7 @@ class LocalApp:
                 file_path.set(selected)
                 load_values_from_selected_column()
             except Exception as exc:
-                messagebox.showerror(APP_TITLE, f"파일을 읽을 수 없습니다.\n{exc}")
+                messagebox.showerror(APP_TITLE, f"파일을 읽을 수 없습니다.\n{error_text(exc)}")
 
         def column_changed(_event=None) -> None:
             load_values_from_selected_column()
@@ -2541,10 +2677,13 @@ class LocalApp:
                 return
             selected_file = Path(file_path.get())
             selected_column = sort_column.get()
-            output = self._ask_save_path_or_none("사용자 지정 순서 정렬 결과를 저장할 위치를 선택하세요", "사용자지정순서_정렬결과")
+            output = self._ask_save_path_or_none(
+                "사용자 지정 순서 정렬 결과를 저장할 위치를 선택하세요", "사용자지정순서_정렬결과", (selected_file,)
+            )
             if not output:
                 return
             dialog.destroy()
+            notices: list[str] = []
 
             def job(progress):
                 progress(10, "원본 파일 읽는 중")
@@ -2553,10 +2692,11 @@ class LocalApp:
                 result = sorter.sort_frame(full_table, selected_column, order_values, metadata=metadata)
                 progress(88, "결과 엑셀 저장 중")
                 ReportWriter().write_xlsx(result, output, mark_result_cells=False, include_privacy_scan=False)
+                notices.extend(issue.message for issue in result.issues)
                 progress(100, "완료")
                 return [output]
 
-            self._run_with_progress("사용자 지정 순서 정렬", job, open_path=output.parent)
+            self._run_with_progress("사용자 지정 순서 정렬", job, open_path=output.parent, notices=notices)
 
         ttk.Button(button_row, text="미리보기 새로고침", command=refresh_preview).pack(side="left")
         ttk.Button(button_row, text="취소", command=cancel).pack(side="right")
@@ -2572,15 +2712,17 @@ class LocalApp:
         target = self._ask_file_or_none("값을 붙일 대상 파일을 선택하세요")
         if not target:
             return
-        output = self._ask_save_path_or_none("값 붙이기 결과를 저장할 위치를 선택하세요", "기준표_값붙이기")
+        output = self._ask_save_path_or_none("값 붙이기 결과를 저장할 위치를 선택하세요", "기준표_값붙이기", (reference, target))
         if not output:
             return
 
+        notices: list[str] = []
+
         def job(progress):
             progress(10, "기준표 읽는 중")
-            reference_frame = load_table(reference)
+            reference_frame = load_table(reference, notices=notices)
             progress(25, "대상표 읽는 중")
-            target_frame = load_table(target)
+            target_frame = load_table(target, notices=notices)
             progress(45, "자동 키와 가져올 컬럼 찾는 중")
             plan = AutoLookupPlanner().infer_lookup_plan(reference_frame, target_frame)
             progress(65, "기준표 값 붙이는 중")
@@ -2591,7 +2733,7 @@ class LocalApp:
             progress(100, "완료")
             return [output]
 
-        self._run_with_progress("기준표 값 붙이기", job, open_path=output.parent)
+        self._run_with_progress("기준표 값 붙이기", job, open_path=output.parent, notices=notices)
 
     def _build_consolidate_tab(self, notebook: ttk.Notebook) -> None:
         frame = ttk.Frame(notebook, padding=12)
@@ -2721,12 +2863,12 @@ class LocalApp:
             self.status.set(f"{label} 완료")
             if open_path:
                 self.open_folder(open_path)
-            messagebox.showinfo(APP_TITLE, f"{label}이 완료되었습니다.")
+            messagebox.showinfo(APP_TITLE, f"{label} 작업을 마쳤습니다.")
         except Exception as exc:
             self.status.set(f"{label} 실패")
             self.log_insert(f"[실패] {label}: {exc}")
             self.log_insert(traceback.format_exc())
-            messagebox.showerror(APP_TITLE, str(exc))
+            messagebox.showerror(APP_TITLE, error_text(exc))
 
     def _run_with_progress(
         self,
@@ -2736,6 +2878,7 @@ class LocalApp:
         on_done=None,
         show_success: bool = True,
         wait: bool = False,
+        notices: list[str] | None = None,
     ) -> None:
         dialog = Toplevel(self.root)
         dialog.title(f"{label} 진행률")
@@ -2804,7 +2947,7 @@ class LocalApp:
                     self.status.set(f"{label} 실패")
                     self.log_insert(f"[실패] {label}: {exc}")
                     self.log_insert(traceback.format_exc())
-                    messagebox.showerror(APP_TITLE, str(exc))
+                    messagebox.showerror(APP_TITLE, error_text(exc))
                 return
 
             outputs = result or []
@@ -2817,8 +2960,12 @@ class LocalApp:
             close_dialog()
             if open_path:
                 self.open_folder(open_path)
-            if show_success:
-                messagebox.showinfo(APP_TITLE, f"{label}이 완료되었습니다.")
+            for notice in notices or []:
+                self.log_insert(notice)
+            if notices:
+                messagebox.showwarning(APP_TITLE, "\n".join([f"{label} 작업을 마쳤지만 확인할 것이 있습니다.", "", *notices]))
+            elif show_success:
+                messagebox.showinfo(APP_TITLE, f"{label} 작업을 마쳤습니다.")
 
         def handle_error(exc, formatted_traceback: str) -> None:
             finished["value"] = True
@@ -2826,7 +2973,7 @@ class LocalApp:
             self.log_insert(f"[실패] {label}: {exc}")
             self.log_insert(formatted_traceback)
             close_dialog()
-            messagebox.showerror(APP_TITLE, str(exc))
+            messagebox.showerror(APP_TITLE, error_text(exc))
 
         def poll_events() -> None:
             try:
