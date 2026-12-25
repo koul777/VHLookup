@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from itertools import combinations
+from numbers import Number
 from typing import Any
 
 import pandas as pd
@@ -15,6 +16,16 @@ from vhlookup_core.normalization import is_blank, is_total_label, normalize_head
 _IDENTIFIER_KEY_HINTS = ("사번", "직원번호", "직원id", "employeeid", "empid", "기관코드", "orgcode")
 _PERIOD_KEY_HINTS = ("지급월", "기준월", "귀속월", "월", "날짜", "일자", "date", "month")
 KEY_SCORE_ROW_LIMIT = 1000
+# 사람마다 하나씩 주는 번호와, 그 밖에 번호를 담는 열의 이름. 두 파일에 있으면 성명보다 먼저 기준열로 쓴다.
+_PERSON_NUMBER_RE = re.compile(r"사번|직원번호|사원번호|교번|학번|직번|개인번호|직원id|employeeid|empid")
+_NUMBER_TITLE_RE = re.compile(r"orgcode|(?:번호|코드)$|^id$")
+_PERSON_NAME_RE = re.compile(
+    r"(?:한글|국문|직원|교직원|임직원|사원|근로자|대상자|신청자)?(?:성명|이름)(?:한글|국문)?|(?:직원|교직원|임직원|사원|대상자|신청자)명"
+    r"|(?:full|employee|emp)?name"
+)
+# 이름이 같은 두 행이 같은 사람인지 가려 주는 열.
+_SAME_PERSON_RE = re.compile(_PERSON_NUMBER_RE.pattern + r"|생년월일|주민등록번호|이메일|휴대폰|휴대전화|핸드폰|email")
+_LEADING_ZERO_RE = re.compile(r"(^|\x1f)0+(?=\d+(?:\x1f|$))")
 # 행에 매긴 번호의 이름. 제목이 빈 열은 "Column 1"처럼 읽는다.
 _ROW_NUMBER_TITLE_RE = re.compile(r"#|연번|순번|번호|일련번호|행번호|순서|순|순위|구분|no|num|seq|index|column\d+")
 
@@ -85,6 +96,7 @@ class KeyRecommender:
             pair for pair in pairs if row_numbers(pair[0], reference[pair[0]]) or row_numbers(pair[1], target[pair[1]])
         }
         candidates: list[KeyCandidate] = []
+        named = {pair for pair in pairs if any(_PERSON_NAME_RE.fullmatch(normalize_header(title)) for title in pair)}
 
         single_candidates: list[tuple[tuple[str, str], KeyCandidate]] = []
         for pair in pairs:
@@ -92,14 +104,18 @@ class KeyRecommender:
             candidates.append(candidate)
             single_candidates.append((pair, candidate))
 
-        best_single = max(
-            (candidate for pair, candidate in single_candidates if pair not in numbered),
-            key=lambda item: item.score,
-            default=None,
+        person_numbers = self._person_numbers(reference_sample, target_sample, single_candidates, named, numbered)
+        if not person_numbers:
+            named = set()
+        best_pair, best_single = max(
+            (item for item in single_candidates if item[0] not in numbered | named),
+            key=lambda item: item[1].score,
+            default=(None, None),
         )
         if (
             best_single is not None
-            and best_single.score >= 0.98
+            # 앞자리 0이 한쪽에서만 빠진 사번은 0.98에 못 미친다. 0을 빼고 거의 다 겹치면 똑같이 확실하다.
+            and (best_single.score >= 0.98 or (best_pair in person_numbers and best_single.loose_overlap_score >= 0.96))
             and best_single.duplicate_ratio_reference <= 0.001
             and best_single.duplicate_ratio_target <= 0.001
         ):
@@ -116,7 +132,40 @@ class KeyRecommender:
                 target_cols = tuple(item[1] for item in combo)
                 candidates.append(self._score(reference_sample, target_sample, reference_cols, target_cols))
         candidates.sort(key=lambda item: item.score, reverse=True)
-        return self._numbered_last(candidates, numbered)[:limit]
+        first, names_only = [], []
+        for candidate in candidates:
+            used = set(zip(candidate.reference_columns, candidate.target_columns))
+            (names_only if used & named and not used & person_numbers else first).append(candidate)
+        return self._numbered_last(first + names_only, numbered)[:limit]
+
+    def _person_numbers(
+        self,
+        reference: pd.DataFrame,
+        target: pd.DataFrame,
+        candidates: list[tuple[tuple[str, str], KeyCandidate]],
+        named: set[tuple[str, str]],
+        numbered: set[tuple[str, str]],
+    ) -> set[tuple[str, str]]:
+        """성명보다 먼저 기준열로 쓸 사번 같은 번호 열. 성명으로 맞추면 이름이 같은 다른 사람의 값이 붙는다.
+
+        빈칸이 많거나, 앞자리 0을 빼고도 절반이 안 겹치거나(번호 체계가 다름), 성명보다 많이 되풀이되는 코드(부서코드)는 뺀다.
+        """
+        names = [candidate for pair, candidate in candidates if pair in named]
+        if not names:
+            return set()
+        most_repeated = [max(getattr(name, side) for name in names) for side in ("duplicate_ratio_reference", "duplicate_ratio_target")]
+        found = set()
+        for pair, candidate in candidates:
+            titles = [normalize_header(title) for title in pair]
+            rarely_repeated = (
+                candidate.duplicate_ratio_reference <= most_repeated[0] and candidate.duplicate_ratio_target <= most_repeated[1]
+            )
+            if pair in numbered | named or candidate.loose_overlap_score < 0.5:
+                continue
+            if any(map(_PERSON_NUMBER_RE.search, titles)) or (rarely_repeated and any(map(_NUMBER_TITLE_RE.search, titles))):
+                if all(values.map(is_blank).mean() <= 0.1 for values in (reference[pair[0]], target[pair[1]])):
+                    found.add(pair)
+        return found
 
     def _samples_of_same_rows(
         self, reference: pd.DataFrame, target: pd.DataFrame, limit: int, reference_counts: set[Any], target_counts: set[Any]
@@ -319,6 +368,53 @@ def build_key_series(
         for row in frame.loc[:, list(columns)].itertuples(index=False, name=None)
     )
     return pd.Series(values, index=frame.index, dtype=object)
+
+
+def zero_variants(loose: pd.Series, exact: pd.Series) -> set[str]:
+    """'0012'와 '12'처럼 앞자리 0만 다른 값이 한 표에 둘 이상 있는 기준값(0을 뺀 모양)."""
+    pairs = pd.DataFrame({"loose": loose, "exact": exact}).drop_duplicates()
+    return set(pairs["loose"][pairs["loose"].duplicated()]) - {""}
+
+
+PairedKeys = tuple[pd.Series, pd.Series, dict[str, str]]
+
+
+def pair_keys(reference: pd.DataFrame, target: pd.DataFrame, key_spec: KeySpec) -> PairedKeys:
+    """두 표의 기준값과, 양쪽에 다 있어도 누구인지 정할 수 없어 잇지 않을 기준값(값: 확인사항 종류)."""
+    frames = ((reference, key_spec.reference_key_columns), (target, key_spec.target_columns()))
+    keys = [build_key_series(frame, columns, key_spec.normalization) for frame, columns in frames]
+    undecided: dict[str, str] = {}
+    is_loose = key_spec.normalization == "loose_numeric"
+    exact = [build_key_series(frame, columns) for frame, columns in frames] if is_loose else keys
+    if any(_LEADING_ZERO_RE.search(key) for texts in exact for key in texts):
+        loose = keys if is_loose else [side.map(lambda key: _LEADING_ZERO_RE.sub(r"\1", key)) for side in keys]
+        unclear = set().union(*map(zero_variants, loose, exact)) & set(loose[0]) & set(loose[1])
+        for key in unclear:
+            rows = [side == key for side in loose]
+            written = [set(texts[mask]) for texts, mask in zip(exact, rows)]
+            if written[0] == written[1]:
+                if is_loose:  # 두 파일에 같은 값이 다 있으면 적힌 그대로 잇는다.
+                    keys = [side.mask(mask, texts) for side, texts, mask in zip(keys, exact, rows)]
+            elif is_loose:
+                undecided[key] = "leading_zero_unclear"
+            elif any(
+                isinstance(value, Number)
+                for (frame, columns), mask in zip(frames, rows)
+                for row in frame.loc[mask, list(columns)].itertuples(index=False, name=None)
+                for value in row
+            ):  # 숫자 칸의 12는 0012였을 수 있다. 양쪽 다 글자면 적힌 그대로가 맞다.
+                undecided.update(dict.fromkeys(written[0] & written[1], "leading_zero_unclear"))
+    titles = [[normalize_header(column) for column in columns] for _frame, columns in frames]
+    if any(_PERSON_NAME_RE.fullmatch(title) for side in titles for title in side) and not any(map(_SAME_PERSON_RE.search, titles[1])):
+        once = set(keys[0][~keys[0].duplicated(keep=False)]) - {""}
+        repeated = keys[1][keys[1].duplicated(keep=False) & keys[1].isin(once)]
+        proofs = [column for column in target.columns if _SAME_PERSON_RE.search(normalize_header(column))]
+        for key, places in repeated.groupby(repeated, sort=False).groups.items():
+            found = [{normalize_key_value(value, "loose_numeric") for value in target.loc[places, column]} for column in proofs]
+            filled = [values for values in found if values != {""}]
+            if not filled or any(len(values) > 1 for values in filled):
+                undecided.setdefault(key, "same_name_unclear")
+    return keys[0], keys[1], undecided
 
 
 _KEY_GAP_RE = re.compile(r"[\s\-\u2010-\u2015\u2212\u200b\ufeff]+")

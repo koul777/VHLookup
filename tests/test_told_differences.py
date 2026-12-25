@@ -186,3 +186,86 @@ def test_total_rows_are_found_whatever_type_pandas_gives_text_columns(kind):
     frame = pd.DataFrame({"부서": pd.Series(["총무과", "총무과", "합계"], dtype=kind), "금액": [100, 200, 300]})
 
     assert total_row_mask(frame).tolist() == [False, False, True]
+
+
+ROSTER = [
+    HEAD,
+    ["003107", "김가온", "총무과"], ["003215", "이나래", "총무과"], ["003340", "박다솜", "인사과"],
+    ["003412", "최라온", "인사과"], ["003555", "김가온", "정보화팀"], ["003601", "정마루", "감사실"],
+]
+PAY = [["사번", "성명", "지급액"], [3215, "이나래", 215], [3340, "박다솜", 340], [3412, "최라온", 412], [3555, "김가온", 555], [3601, "정마루", 601], [9001, "오바다", 901]]
+
+
+@pytest.mark.parametrize("number", ["사번", "교번", "직원번호"])
+@pytest.mark.parametrize("pay_first", [False, True])
+def test_employee_numbers_that_lost_leading_zeros_still_come_before_names(tmp_path, number, pay_first):
+    """명단의 '003107'이 급여표에 3107로 적혀 있으면 성명으로 맞춰, 이름이 같은 다른 사람의 급여가 붙었다."""
+    roster = _save(tmp_path, "명단.xlsx", [[number, *HEAD[1:]], *ROSTER[1:]])
+    pay = _save(tmp_path, "급여.xlsx", PAY)
+    result = ConsolidationEngine().merge_files_by_columns([pay, roster] if pay_first else [roster, pay])
+    frame = result.result_frame
+    paid = {int(key): value for key, value in zip(frame.iloc[:, 0], frame["지급액"]) if pd.notna(value)}
+    assert paid == {3215: 215, 3340: 340, 3412: 412, 3555: 555, 3601: 601, 9001: 901}
+    assert len(frame) == 7 and not _lines(result, tmp_path, "두 파일의 값이 다름")
+
+
+def test_name_shared_by_one_person_in_each_file_does_not_beat_the_number(tmp_path):
+    """이름이 한 파일 안에서는 겹치지 않아도, 명단의 김가온과 급여표의 김가온은 다른 사람일 수 있다."""
+    roster = _save(tmp_path, "명단.xlsx", [HEAD, *[row for row in ROSTER[1:] if row[0] != "003555"]])
+    frame = ConsolidationEngine().merge_files_by_columns([roster, _save(tmp_path, "급여.xlsx", PAY)]).result_frame
+    assert frame["지급액"].isna().tolist() == [True] + [False] * 6
+    assert frame["사번"].astype(str).tolist()[5:] == ["3555", "9001"]
+
+
+@pytest.mark.parametrize("pay_value", [12, "12"])
+def test_values_that_differ_only_by_leading_zeros_in_one_file_are_not_joined(tmp_path, pay_value):
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["0012", "가상일"], ["12", "나상일"], ["0200", "가상이"]])
+    second = _save(tmp_path, "급여.xlsx", [["사번", "급여"], [pay_value, 100], [200, 200]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second])
+
+    assert result.result_frame["급여"].fillna(0).tolist() == [0, 0, 200, 100]
+    lines = _lines(result, tmp_path, "앞자리 0만 다른 기준값이 여럿")
+    assert len(lines) == 3 and all("2행 '0012', 3행 '12'" in line["판단 내용"] and "급여.xlsx) 2행 '12'" in line["판단 내용"] for line in lines)
+    assert "값을 붙이지 않은 행이 3개" in "\n".join(skipped_file_notices(result))
+
+
+def test_number_cell_is_not_matched_to_the_shorter_of_two_numbers(tmp_path):
+    """다른 사번에는 0이 없어도 숫자 칸의 12는 '0012'에서 0이 빠진 값일 수 있다. 글자로 적힌 '12'는 그대로 맞춘다."""
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["0012", "가상일"], ["12", "나상일"], ["10200", "가상이"]])
+    for value, expected in ((12, [0, 0, 200, 100]), ("12", [0, 100, 200])):
+        second = _save(tmp_path, "급여.xlsx", [["사번", "급여"], [value, 100], [str(10200), 200]])
+        assert ConsolidationEngine().merge_files_by_columns([first, second]).result_frame["급여"].fillna(0).tolist() == expected
+
+
+def test_numbers_written_the_same_in_both_files_are_joined_as_written(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["사번", "성명"], ["0012", "가상일"], ["12", "나상일"], ["0200", "가상이"]])
+    second = _save(tmp_path, "급여.xlsx", [["사번", "급여"], ["12", 100], ["0012", 1200], [200, 200]])
+    assert ConsolidationEngine().merge_files_by_columns([first, second]).result_frame["급여"].tolist() == [1200, 100, 200]
+
+
+def test_leading_zeros_lost_in_a_column_that_is_not_the_key_are_told_in_one_line(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["성명", "사번"], ["가상일", "000002"], ["가상이", "000003"], ["가상삼", "000004"]])
+    second = _save(tmp_path, "급여.xlsx", [["성명", "사번", "급여"], ["가상이", 3, 300], ["가상일", 2, 200], ["가상삼", 9, 400]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second], preferred_base_key_columns=("성명",))
+    line, = _lines(result, tmp_path, "앞자리 0만 다른 값")
+    assert "2행 있어" in line["판단 내용"] and "명단.xlsx 2행 '000002', 급여.xlsx 3행 '2'" in line["판단 내용"]
+    different, = _lines(result, tmp_path, "두 파일의 값이 다름")
+    assert "'000004'" in different["판단 내용"] and "'9'" in different["판단 내용"]
+
+
+def test_people_with_the_same_name_are_left_blank_when_only_the_name_can_match(tmp_path):
+    first = _save(tmp_path, "명단.xlsx", [["성명", "부서"], ["김가온", "총무과"], ["이나래", "총무과"], ["김가온", "정보화팀"]])
+    second = _save(tmp_path, "급여.xlsx", [["성명", "지급액"], ["이나래", 215], ["김가온", 555]])
+    result = ConsolidationEngine().merge_files_by_columns([first, second])
+
+    assert result.result_frame["지급액"].fillna(0).tolist() == [0, 215, 0, 555]
+    lines = _lines(result, tmp_path, "이름이 같은 사람이 여럿")
+    assert len(lines) == 3 and all("2행, 4행" in line["판단 내용"] and "급여.xlsx) 3행" in line["판단 내용"] for line in lines)
+
+
+@pytest.mark.parametrize("second_number, paid", [("A1", [555, 215, 555]), ("A3", [0, 215, 0, 555])])
+def test_same_name_is_joined_when_the_number_shows_it_is_one_person(tmp_path, second_number, paid):
+    first = _save(tmp_path, "교육.xlsx", [["사번", "성명", "과정"], ["A1", "김가온", "안전"], ["A2", "이나래", "안전"], [second_number, "김가온", "보안"]])
+    second = _save(tmp_path, "급여.xlsx", [["성명", "지급액"], ["이나래", 215], ["김가온", 555]])
+    frame = ConsolidationEngine().merge_files_by_columns([first, second]).result_frame
+    assert frame["지급액"].fillna(0).tolist() == paid
