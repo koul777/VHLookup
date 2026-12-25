@@ -158,11 +158,7 @@ class AutoLookupPlanner:
         target_loose = build_key_series(target, target_key_columns, normalization="loose_numeric")
 
         exact_overlap = len(set(reference_text[reference_text != ""]).intersection(set(target_text[target_text != ""])))
-        shared = set(reference_loose[reference_loose != ""]).intersection(set(target_loose[target_loose != ""]))
-        # 한 표에 '0012'와 '12'가 함께 있으면 0을 뺀 값으로는 하나로 세므로, 적힌 모양의 수로 견준다.
-        loose_overlap = min(
-            texts[loose.isin(shared)].nunique() for texts, loose in ((reference_text, reference_loose), (target_text, target_loose))
-        )
+        loose_overlap = len(set(reference_loose[reference_loose != ""]).intersection(set(target_loose[target_loose != ""])))
         if loose_overlap > exact_overlap:
             return "loose_numeric"
         return "text"

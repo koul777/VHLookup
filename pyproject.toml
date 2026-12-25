@@ -30,5 +30,6 @@ vhlookup-app = "vhlookup_app.main:main"
 where = ["src"]
 
 [tool.pytest.ini_options]
+addopts = "--basetemp=C:/tmp/vhlookup_pytest_tmp"
 pythonpath = ["src"]
 testpaths = ["tests"]

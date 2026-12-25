@@ -9,7 +9,7 @@ import pandas as pd
 
 from vhlookup_core.auto import AutoLookupPlanner
 from vhlookup_core.header import HeaderDetector
-from vhlookup_core.keys import build_key_series, counts_rows, pair_keys, zero_variants
+from vhlookup_core.keys import build_key_series, counts_rows
 from vhlookup_core.loader import ExcelLoader, FileReadError, data_files, failed_file_issue, file_labels
 from vhlookup_core.mapper import ColumnMapper
 from vhlookup_core.merge import MergeEngine
@@ -17,7 +17,6 @@ from vhlookup_core.models import JobResult, KeySpec, SheetData, ValidationIssue
 from vhlookup_core.normalization import (
     display_value,
     is_blank,
-    looks_like_numeric_id_mismatch,
     normalize_header,
     normalize_key_value,
     only_notation_differs,
@@ -641,13 +640,9 @@ class ConsolidationEngine:
 
         붙인 뒤의 결과표와, 값이 달라 더 붙인 열(원래 이름: 결과 이름)을 돌려준다.
         """
-        paired = pair_keys(reference, result, key_spec)
-        matched = merger.match_rows(reference, result, key_spec, paired)
+        matched = merger.match_rows(reference, result, key_spec)
         shared = self._shared_columns(reference, result, key_spec)
         differences = {column: self._value_differences(reference[column], result[target], matched) for column, target in shared.items()}
-        for column, target in shared.items():
-            differences[column], same = self._split_leading_zeros(reference[column], result[target], differences[column])
-            self._add_same_value_issue(issues, target, same, matched, places, column_places.get(target, {}), result_places)
         extra = [column for column in shared if attach_different and differences[column] and column not in value_columns]
         chosen = {*value_columns, *extra}
         ordered = [*value_columns, *extra] if not extra else [column for column in reference.columns if column in chosen]
@@ -673,7 +668,6 @@ class ConsolidationEngine:
             include_unmatched_reference=True,
             # 기준열을 직접 고르면 이 파일의 열을 모두 따로 붙이므로 채울 칸이 없다.
             shared_columns={column: target for column, target in shared.items() if column not in value_columns},
-            paired=paired,
         )
         attached_places = {index: places[row] for index, row in matched.items()}
         column_places.update({name: attached_places for name in names.values()})
@@ -709,56 +703,6 @@ class ConsolidationEngine:
             if is_blank(left) or not only_notation_differs(left, right):
                 found.append((index, left, right))
         return found
-
-    def _split_leading_zeros(
-        self, reference_values: pd.Series, result_values: pd.Series, differences: list[tuple[int, object, object]]
-    ) -> tuple[list[tuple[int, object, object]], list[tuple[int, object, object]]]:
-        """값이 다른 행을 정말 다른 것과 '000002'와 2처럼 앞자리 0만 다른 것으로 나눈다. 한 표에 0012와 12가 함께 있으면 다른 값이다."""
-        if not any(looks_like_numeric_id_mismatch(left, right) for _index, left, right in differences):
-            return differences, []
-        apart = set().union(
-            *(
-                zero_variants(values.map(lambda value: normalize_key_value(value, "loose_numeric")), values.map(normalize_key_value))
-                for values in (reference_values, result_values)
-            )
-        )
-        different, same = [], []
-        for item in differences:
-            is_same = looks_like_numeric_id_mismatch(item[1], item[2]) and normalize_key_value(item[1], "loose_numeric") not in apart
-            (same if is_same else different).append(item)
-        return different, same
-
-    def _add_same_value_issue(
-        self,
-        issues: list[ValidationIssue],
-        column: str,
-        same: list[tuple[int, object, object]],
-        matched: dict[int, int],
-        places: list[Place],
-        origins: dict[int, Place],
-        result_places: list[Place],
-    ) -> None:
-        if not same:
-            return
-        found = [(origins.get(index, result_places[index]), places[matched[index]], left, right) for index, left, right in same]
-        examples = "; ".join(
-            f"{ours[0]} {ours[2]}행 '{display_value(left)}', {theirs[0]} {theirs[2]}행 '{display_value(right)}'"
-            for ours, theirs, left, right in found[:EXAMPLE_LIMIT]
-        )
-        file_name, sheet_name, row_number = found[0][0]
-        issues.append(
-            ValidationIssue(
-                issue_type="leading_zero_same",
-                message=f"'{column}' 열에 앞자리 0만 다른 값이 {len(same)}행 있어 같은 값으로 보았습니다: {examples}"
-                + (" 등" if len(same) > EXAMPLE_LIMIT else "")
-                + ". 결과에는 앞의 값을 두었습니다.",
-                severity="info",
-                file_name=file_name,
-                sheet_name=sheet_name,
-                row_number=row_number,
-                details={"result_columns": [column], "result_indices": [index for index, _left, _right in same], "mark_cells": False},
-            )
-        )
 
     def _add_difference_issues(
         self,
@@ -882,22 +826,10 @@ class ConsolidationEngine:
                 first = issue.details["same_key_indices"][0]
                 if first not in same_key_texts:
                     same_key_texts[first] = self._same_key_text(issue, keys, result_places)
-                updates["message"] = f"같은 기준값이 여러 행에 있습니다({same_key_texts[first]}). " + (
-                    "붙일 값이 있으면 각 행에 똑같이 들어갑니다."
-                    if issue.details["attached"]
-                    else "앞자리 0만 달라 같은 대상인지 알 수 없으므로 값을 붙이지 않았습니다."
-                )
-            elif issue.issue_type in ("leading_zero_unclear", "same_name_unclear"):
-                is_zero = issue.issue_type == "leading_zero_unclear"
-                ours, theirs = (
-                    self._rows_text(issue.details[side], side_places, is_zero)
-                    for side, side_places in (("target_rows", result_places), ("reference_rows", places))
-                )
                 updates["message"] = (
-                    f"앞자리 0만 다른 기준값이 여럿이라({ours}) {file_label} {theirs}이 어느 것인지 정할 수 없습니다. "
-                    if is_zero
-                    else f"이름이 같은 행이 여럿이라({ours}) {file_label} {theirs}이 누구인지 정할 수 없습니다. "
-                ) + ("값을 붙이지 않고 비워 두었습니다." if reference_index is None else "붙이지 않고 행만 추가했습니다.")
+                    f"같은 기준값이 여러 행에 있습니다({same_key_texts[first]}). "
+                    "붙일 값이 있으면 각 행에 똑같이 들어갑니다."
+                )
             elif issue.issue_type == "key_separator_differs":
                 ours, theirs = issue.details["key_texts"]
                 twin_file, _sheet, twin_row = places[issue.details["twin_index"]]
@@ -923,14 +855,14 @@ class ConsolidationEngine:
 
     def _same_key_text(self, issue: ValidationIssue, keys: list[str], result_places: list[Place]) -> str:
         """기준값이 같은 행들. 앞자리 0처럼 적은 모양이 다르면 값도 적는다."""
-        rows = [(row, keys[row].replace(chr(31), " / ")) for row in issue.details["same_key_indices"]]
-        return self._rows_text(rows, result_places, len({text for _row, text in rows}) > 1)
-
-    def _rows_text(self, rows: list[tuple[int, str]], places: list[Place], with_value: bool) -> str:
-        files = {places[row][0] for row, _text in rows}
+        rows = issue.details["same_key_indices"]
+        shapes = {keys[row] for row in rows}
+        files = {result_places[row][0] for row in rows}
         parts = [
-            (f"{places[row][0]} " if len(files) > 1 else "") + f"{places[row][2]}행" + (f" '{text}'" if with_value else "")
-            for row, text in rows[:EXAMPLE_LIMIT]
+            (f"{result_places[row][0]} " if len(files) > 1 else "")
+            + f"{result_places[row][2]}행"
+            + (f" '{keys[row].replace(chr(31), ' / ')}'" if len(shapes) > 1 else "")
+            for row in rows[:EXAMPLE_LIMIT]
         ]
         return ", ".join(parts) + (f" 외 {len(rows) - EXAMPLE_LIMIT}행" if len(rows) > EXAMPLE_LIMIT else "")
 

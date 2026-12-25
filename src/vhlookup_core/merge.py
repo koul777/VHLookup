@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Collection
-
 import pandas as pd
 
-from vhlookup_core.keys import PairedKeys, build_key_series, pair_keys, separator_twins
+from vhlookup_core.keys import build_key_series, separator_twins
 from vhlookup_core.models import JobResult, KeySpec, ValidationIssue
 from vhlookup_core.normalization import is_blank, normalize_header, normalize_key_value
 
@@ -18,12 +16,11 @@ def _key_text(values: pd.Series) -> str:
 
 
 class MergeEngine:
-    def match_rows(
-        self, reference: pd.DataFrame, target: pd.DataFrame, key_spec: KeySpec, paired: PairedKeys | None = None
-    ) -> dict[int, int]:
-        """대상표의 행마다 짝이 되는 기준표의 행. 기준표에 두 번 나오거나 누구인지 정할 수 없는 기준값은 뺀다."""
-        reference_keys, target_keys, undecided = paired or pair_keys(reference, target, key_spec)
-        usable = reference_keys[(reference_keys != "") & ~reference_keys.duplicated(keep=False) & ~reference_keys.isin(undecided)]
+    def match_rows(self, reference: pd.DataFrame, target: pd.DataFrame, key_spec: KeySpec) -> dict[int, int]:
+        """대상표의 행마다 짝이 되는 기준표의 행. 기준표에 두 번 나오는 기준값은 짝을 정할 수 없어 뺀다."""
+        reference_keys = build_key_series(reference, key_spec.reference_key_columns, key_spec.normalization)
+        target_keys = build_key_series(target, key_spec.target_columns(), key_spec.normalization)
+        usable = reference_keys[(reference_keys != "") & ~reference_keys.duplicated(keep=False)]
         rows = {key: int(index) for index, key in usable.items()}
         return {int(index): rows[key] for index, key in target_keys.items() if key in rows}
 
@@ -36,12 +33,8 @@ class MergeEngine:
         output_suffix: str = "_from_reference",
         include_unmatched_reference: bool = False,
         shared_columns: dict[str, str] | None = None,
-        paired: PairedKeys | None = None,
     ) -> JobResult:
-        """shared_columns는 양쪽에 다 있는 열(기준표 이름: 대상표 이름). 기준표에만 있는 행을 더할 때 그 칸을 채운다.
-
-        paired는 이미 구한 pair_keys의 결과. 같은 두 표에서 다시 구하지 않으려고 받는다.
-        """
+        """shared_columns는 양쪽에 다 있는 열(기준표 이름: 대상표 이름). 기준표에만 있는 행을 더할 때 그 칸을 채운다."""
         missing_values = [column for column in value_columns if column not in reference.columns]
         if missing_values:
             raise KeyError(f"Missing reference value columns: {missing_values}")
@@ -50,17 +43,8 @@ class MergeEngine:
         target_key_columns = key_spec.target_columns()
         if len(ref_key_columns) != len(target_key_columns):
             raise ValueError("기준표와 대상표의 키 컬럼 수가 같아야 합니다.")
-        reference_keys, target_keys, undecided = paired or pair_keys(reference, target, key_spec)
-        # 정하지 못한 기준값마다 양쪽의 행과 적힌 모양. 확인사항에 어느 행인지 적는다.
-        undecided_rows: dict[str, dict[str, list[tuple[int, str]]]] = {key: {"target_rows": [], "reference_rows": []} for key in undecided}
-        for frame, columns, keys, side in (
-            (target, target_key_columns, target_keys, "target_rows"),
-            (reference, ref_key_columns, reference_keys, "reference_rows"),
-        ):
-            chosen = keys[keys.isin(undecided)]
-            texts = build_key_series(frame.loc[chosen.index], columns)
-            for (row_index, key), text in zip(chosen.items(), texts):
-                undecided_rows[key][side].append((int(row_index), text.replace("\x1f", " / ")))
+        reference_keys = build_key_series(reference, ref_key_columns, key_spec.normalization)
+        target_keys = build_key_series(target, target_key_columns, key_spec.normalization)
         reference_loose_key_lookup = self._build_loose_key_lookup(reference, ref_key_columns, reference_keys)
 
         issues: list[ValidationIssue] = []
@@ -93,14 +77,13 @@ class MergeEngine:
         self._append_duplicate_issues(
             issues,
             target_with_key,
-            {key for key in duplicate_target_keys if undecided.get(key) != "same_name_unclear"},
+            duplicate_target_keys,
             "target_duplicate_key",
             "같은 키가 대상표에 2건 이상 존재합니다.",
-            undecided,
         )
 
         unique_reference = reference_with_key[
-            ~reference_with_key["__vh_key"].isin(duplicate_reference_keys | set(undecided))
+            ~reference_with_key["__vh_key"].isin(duplicate_reference_keys)
             & (reference_with_key["__vh_key"] != "")
         ].copy()
         attach_columns = ["__vh_key", *value_columns]
@@ -124,17 +107,6 @@ class MergeEngine:
                         message="대상표 키 값이 비어 있습니다.",
                         row_number=row_number,
                         details={"result_indices": [int(row_index)], "result_columns": output_value_columns},
-                    )
-                )
-            elif key in undecided:
-                issues.append(
-                    ValidationIssue(
-                        issue_type=undecided[key],
-                        message="앞자리 0만 다른 기준값이 여럿이라 어느 것과 같은지 정할 수 없어 비워 두었습니다."
-                        if undecided[key] == "leading_zero_unclear"
-                        else "이름이 같은 사람이 대상표에 여럿이라 누구의 값인지 정할 수 없어 비워 두었습니다.",
-                        row_number=row_number,
-                        details={**undecided_rows[key], "result_indices": [int(row_index)], "result_columns": output_value_columns},
                     )
                 )
             elif key in duplicate_reference_key_set:
@@ -198,7 +170,7 @@ class MergeEngine:
             # 중복 키와 빈 키는 짝을 정할 수 없을 뿐 자료는 있으므로 결과에 행으로 남긴다.
             for row_index, row in reference_with_key.iterrows():
                 key = row["__vh_key"]
-                duplicated = key in duplicate_reference_keys or key in undecided
+                duplicated = key in duplicate_reference_keys
                 if key != "" and key in target_key_set and not duplicated:
                     continue
                 if key == "" and is_blank_row(row[list(reference.columns)]):
@@ -214,9 +186,6 @@ class MergeEngine:
                 if not key:
                     issue_type = "reference_blank_key"
                     message = "붙일 파일의 기준값이 비어 있어 짝을 찾지 못하고 행만 추가했습니다."
-                elif key in undecided:
-                    issue_type = undecided[key]
-                    message = "대상표의 어느 행과 같은 대상인지 정할 수 없어 행만 추가했습니다."
                 elif key in target_key_set:
                     issue_type = "reference_duplicate_added"
                     message = "붙일 파일에 같은 기준값이 여러 건이라 짝을 정하지 못하고 행만 추가했습니다."
@@ -230,7 +199,6 @@ class MergeEngine:
                         row_number=len(result) + len(reference_only_rows) + 1,
                         details={
                             "reference_index": int(row_index),
-                            **undecided_rows.get(key, {}),
                             "result_indices": [len(result) + len(reference_only_rows) - 1],
                             "source_key": key,
                             "result_columns": reference_only_columns,
@@ -260,7 +228,6 @@ class MergeEngine:
         duplicate_keys: set[str],
         issue_type: str,
         message: str,
-        undecided: Collection[str] = (),
     ) -> None:
         if not duplicate_keys:
             return
@@ -272,7 +239,7 @@ class MergeEngine:
             if key in duplicate_keys:
                 # 결과표는 대상표의 행 순서를 따른다. 기준표의 행 번호로 결과 행을 찾으면 다른 사람에게 표시된다.
                 place = (
-                    {"result_indices": [int(row_index)], "same_key_indices": same_key_rows[key], "attached": key not in undecided}
+                    {"result_indices": [int(row_index)], "same_key_indices": same_key_rows[key]}
                     if issue_type == "target_duplicate_key"
                     else {"reference_index": int(row_index), "result_indices": []}
                 )

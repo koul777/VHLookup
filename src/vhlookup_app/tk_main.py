@@ -124,10 +124,6 @@ def skipped_file_notices(result: JobResult) -> list[str]:
     twins = sum(issue.issue_type == "key_separator_differs" for issue in result.issues)
     if twins:
         lines.append(f"공백이나 하이픈, 대소문자만 달라 짝을 짓지 못한 기준값이 {twins}개 있습니다. 확인사항 시트에 두 파일의 행 번호가 있습니다.")
-    for issue_type, reason in (("same_name_unclear", "이름이 같은 사람이 여럿이라"), ("leading_zero_unclear", "앞자리 0만 다른 기준값이 여럿이라")):
-        count = sum(issue.issue_type == issue_type for issue in result.issues)
-        if count:
-            lines.append(f"{reason} 값을 붙이지 않은 행이 {count}개 있습니다. 확인사항 시트를 보고 직접 옮기거나 원본을 고친 뒤 다시 합치세요.")
     return lines
 
 

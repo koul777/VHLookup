@@ -72,29 +72,6 @@ def kept_values(folder: Path) -> str:
     return f"{kept}/{total}"
 
 
-def pay_of_others(folder: Path) -> str:
-    """한쪽 파일의 사번에서만 앞자리 0이 빠졌을 때 남의 급여가 붙거나 제 급여를 못 붙인 사람. 이름이 같은 사람이 섞여 있다."""
-    wrong = missing = total = 0
-    for seed in range(60):
-        rng = random.Random(seed)
-        numbers = rng.sample(range(1000, 99999), rng.choice([20, 60, 150]) + 3)
-        names = {i: rng.choice("김이박최정강조윤장임한오서신권황안송류홍") + rng.choice(["가온", "나래", "다솜", "라온", "마루", "바다", "사랑", "아라"]) for i in numbers}
-        roster, joined = numbers[:-3], numbers[-3:]
-        unpaid = set(rng.sample(roster, len(roster) // 15 + 1))
-        paid = [i for i in roster if i not in unpaid] + joined
-        rng.shuffle(paid)
-        shapes = [lambda i: f"{i:06d}", int]
-        ours, theirs = shapes if seed % 2 else shapes[::-1]
-        pd.DataFrame({"사번": map(ours, roster), "성명": [names[i] for i in roster]}).to_excel(folder / "명단0.xlsx", index=False)
-        pd.DataFrame({"사번": map(theirs, paid), "성명": [names[i] for i in paid], "급여": paid}).to_excel(folder / "급여0.xlsx", index=False)
-        found = ConsolidationEngine().merge_files_by_columns([folder / "명단0.xlsx", folder / "급여0.xlsx"]).result_frame["급여"].tolist()
-        for i, value in zip(roster, found):
-            total += 1
-            wrong += pd.notna(value) and value != i
-            missing += pd.isna(value) and i not in unpaid
-    return f"남의 급여 {wrong}명, 못 붙임 {missing}명 / {total}명"
-
-
 def pivot_total(folder: Path) -> str:
     """원본에 '합계' 줄이 있는 시트 두 장의 피벗 총합계. 바른 값은 600이다."""
     book = folder / "합계 줄.xlsx"
@@ -124,7 +101,6 @@ def main() -> None:
         print(f"pandas {pd.__version__}, Python {sys.version.split()[0]}")
         print("큰 명단에서 사번을 기준열로 고름:", right_keys())
         print("값이 다른 칸에서 둘째 파일 값이 남음:", kept_values(folder))
-        print("사번의 앞자리 0이 한쪽에서만 빠진 명단:", pay_of_others(folder))
         print("합계 줄이 있는 자료의 피벗 총합계(바른 값 600):", pivot_total(folder))
         print("열 합치기 5,000행 두 파일:", seconds(lambda: ConsolidationEngine().merge_files_by_columns([folder / "a.xlsx", folder / "b.xlsx"])))
         print("전/후 비교 5,000행 두 파일:", seconds(lambda: WorkbookDiffEngine().compare_files(folder / "b.xlsx", folder / "c.xlsx")))
