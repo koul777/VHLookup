@@ -148,6 +148,6 @@ def total_row_mask(frame: pd.DataFrame) -> pd.Series:
     found = pd.Series(False, index=frame.index)
     for position in range(frame.shape[1]):
         column = frame.iloc[:, position]
-        if pd.api.types.is_object_dtype(column):
+        if pd.api.types.is_object_dtype(column) or pd.api.types.is_string_dtype(column):  # pandas 3은 글자 열이 str이다.
             found |= column.map(is_total_label).astype(bool)
     return found if not found.all() else ~found

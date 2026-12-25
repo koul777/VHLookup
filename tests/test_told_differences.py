@@ -4,6 +4,7 @@ import pytest
 
 from vhlookup_app.tk_main import skipped_file_notices
 from vhlookup_core.consolidation import ConsolidationEngine
+from vhlookup_core.normalization import total_row_mask
 from vhlookup_core.report import ReportWriter
 from vhlookup_core.workbook_diff import WorkbookDiffEngine, WorkbookDiffReportWriter
 
@@ -177,3 +178,11 @@ def test_large_lists_in_a_different_order_are_matched_by_the_person_not_the_depa
     assert len(result.result_frame) == count
     assert list(result.result_frame["급여"]) == list(range(count))
     assert not result.issues
+
+
+@pytest.mark.parametrize("kind", [object, "string"])
+def test_total_rows_are_found_whatever_type_pandas_gives_text_columns(kind):
+    # pandas 3은 글자 열을 object가 아니라 str로 둔다. 놓치면 피벗 총합계가 두 배가 된다.
+    frame = pd.DataFrame({"부서": pd.Series(["총무과", "총무과", "합계"], dtype=kind), "금액": [100, 200, 300]})
+
+    assert total_row_mask(frame).tolist() == [False, False, True]
