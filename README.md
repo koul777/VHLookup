@@ -6,6 +6,17 @@
 
 [프로그램 내려받기(zip)](https://github.com/koul777/VHLookup/releases/latest/download/VHLookupLocal_v1.4.zip) · [메뉴 여덟 개 이어보기 영상](docs/videos/VHLookup_menu_walkthrough.mp4) · [소개 영상](docs/videos/VHLookup_brand_trailer.mp4) · [사용설명서 PDF](https://raw.githubusercontent.com/koul777/VHLookup/main/docs/manuals/VHLookup_User_Guide.pdf)
 
+## 업데이트 내역
+
+### 2026-12-25
+
+- 원본에 `합계` 줄이 있으면 피벗 총합계가 두 배로 나오던 문제를 고쳤습니다.
+- 열 합치기에서 이름이 같은 열의 값이 파일마다 다르면 둘 다 남기고, 어느 행이 다른지 `확인사항`에 적습니다. 전에는 첫 파일 값만 남고 알림이 없었습니다.
+- 큰 명단에서 사번 대신 부서를 기준열로 고르던 문제를 고쳤습니다. 시험한 144번 가운데 사번을 고른 것이 49번에서 144번으로 늘었습니다.
+- 기준값이 겹치거나, 공백과 하이픈만 다르거나, 앞자리 0이 다르면 알립니다.
+
+**이 변경은 소스에만 있습니다.** 내려받는 `VHLookupLocal_v1.4.zip`에는 아직 들어 있지 않습니다. 그 전 내역은 [변경 내역](docs/CHANGELOG.md)에 있습니다.
+
 ## 누가 언제 쓰나
 
 공공기관, 교육청, 학교에서 인사, 총무, 예산 일을 하는 사람이 다음과 같은 때 씁니다.
