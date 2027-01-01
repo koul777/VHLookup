@@ -6,20 +6,20 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
 
 from vhlookup_core.excel_comments import make_comment
 from vhlookup_core.header import HeaderDetector
-from vhlookup_core.keys import KeyRecommender, build_key_series, duplicate_ratio, spread_sample
+from vhlookup_core.keys import KeyProfile, KeyRecommender, build_key_series, infer_key_series, spread_sample
 from vhlookup_core.loader import ExcelLoader
 from vhlookup_core.mapper import ColumnMapper
-from vhlookup_core.normalization import display_value, is_blank, normalize_header, normalize_key_parts
+from vhlookup_core.normalization import display_value, normalize_header, normalize_key_value
+from vhlookup_core.report_sheet import ReportSheet
 from vhlookup_core.sheet import SheetDetector
 
 
 COLUMN_SCORE_ROW_LIMIT = 1000
-WIDTH_SCAN_ROW_LIMIT = 200
 LARGE_DIFF_MARK_CELL_LIMIT = 20_000
 MAX_DIFF_COMMENT_COUNT = 20_000
 ProgressCallback = Callable[[int, str], None]
@@ -91,13 +91,12 @@ class WorkbookDiffEngine:
             before_to_after.update(column_mapping_override)
         if len(set(before_to_after.values())) != len(before_to_after):
             raise ValueError("후 파일의 같은 컬럼을 두 번 연결했습니다. 컬럼 매칭을 확인하세요.")
-        after_aligned = pd.DataFrame(index=after_frame.index)
-        for before_column, after_column in before_to_after.items():
-            after_aligned[before_column] = after_frame[after_column]
-
-        common_columns = [column for column in before_frame.columns if column in after_aligned.columns]
-        before_only_columns = [column for column in before_frame.columns if column not in common_columns]
-        after_only_columns = [column for column in after_frame.columns if column not in set(before_to_after.values())]
+        after_aligned = after_frame.loc[:, list(before_to_after.values())]
+        after_aligned.columns = list(before_to_after)
+        mapped_after = set(before_to_after.values())
+        common_columns = [column for column in before_frame.columns if column in before_to_after]
+        before_only_columns = [column for column in before_frame.columns if column not in before_to_after]
+        after_only_columns = [column for column in after_frame.columns if column not in mapped_after]
         if key_columns:
             missing_keys = [column for column in key_columns if column not in common_columns]
             if missing_keys:
@@ -112,9 +111,9 @@ class WorkbookDiffEngine:
         comments: list[CellComment] = []
 
         if resolved_key_columns:
-            key_normalization = self._infer_key_normalization(before_frame, after_aligned, resolved_key_columns)
-            before_keys = build_key_series(before_frame, resolved_key_columns, key_normalization)
-            after_keys = build_key_series(after_aligned, resolved_key_columns, key_normalization)
+            _, before_keys, after_keys = infer_key_series(
+                before_frame, after_aligned, resolved_key_columns, resolved_key_columns
+            )
             duplicate_before = int(before_keys[before_keys != ""].duplicated(keep=False).sum())
             duplicate_after = int(after_keys[after_keys != ""].duplicated(keep=False).sum())
             blank_before = int((before_keys == "").sum())
@@ -137,8 +136,8 @@ class WorkbookDiffEngine:
                 after_frame,
                 after_aligned,
                 before_to_after,
-                resolved_key_columns,
-                key_normalization,
+                before_keys,
+                after_keys,
                 compare_columns,
                 diff_rows,
                 row_rows,
@@ -146,11 +145,11 @@ class WorkbookDiffEngine:
                 progress_callback,
             )
             compare_basis = "키 컬럼: " + ", ".join(resolved_key_columns)
-            matched_keys = set(before_keys[before_keys != ""]) & set(after_keys[after_keys != ""])
+            matched_keys = set(before_keys) & set(after_keys)
             key_review = {
                 "matched_key_count": len(matched_keys),
-                "blank_key_rows_before": int((before_keys == "").sum()),
-                "blank_key_rows_after": int((after_keys == "").sum()),
+                "blank_key_rows_before": blank_before,
+                "blank_key_rows_after": blank_after,
                 "key_match_rate": round(len(matched_keys) / max(len(before_keys), len(after_keys), 1), 4),
             }
         else:
@@ -255,8 +254,8 @@ class WorkbookDiffEngine:
         return ()
 
     def _is_good_key(self, before: pd.Series, after: pd.Series) -> bool:
-        before_values = before.map(lambda value: normalize_key_parts([value], "loose_numeric"))
-        after_values = after.map(lambda value: normalize_key_parts([value], "loose_numeric"))
+        before_values = before.map(lambda value: normalize_key_value(value, "loose_numeric"))
+        after_values = after.map(lambda value: normalize_key_value(value, "loose_numeric"))
         before_non_blank = before_values[before_values != ""]
         after_non_blank = after_values[after_values != ""]
         if before_non_blank.empty or after_non_blank.empty:
@@ -268,70 +267,36 @@ class WorkbookDiffEngine:
         overlap = len(set(before_non_blank).intersection(set(after_non_blank)))
         return overlap / max(min(before_non_blank.nunique(), after_non_blank.nunique()), 1) >= 0.5
 
-    def _infer_key_normalization(
-        self,
-        before_frame: pd.DataFrame,
-        after_aligned: pd.DataFrame,
-        key_columns: tuple[str, ...],
-    ) -> str:
-        before_text = build_key_series(before_frame, key_columns)
-        after_text = build_key_series(after_aligned, key_columns)
-        before_loose = build_key_series(before_frame, key_columns, normalization="loose_numeric")
-        after_loose = build_key_series(after_aligned, key_columns, normalization="loose_numeric")
-        exact_overlap = len(set(before_text[before_text != ""]).intersection(set(after_text[after_text != ""])))
-        loose_overlap = len(set(before_loose[before_loose != ""]).intersection(set(after_loose[after_loose != ""])))
-        return "loose_numeric" if loose_overlap > exact_overlap else "text"
-
     def _with_data_overlap_column_mapping(
         self,
         before_frame: pd.DataFrame,
         after_frame: pd.DataFrame,
         mapping: dict[str, str],
     ) -> dict[str, str]:
+        used_after = set(mapping.values())
+        unmatched_before = [col for col in before_frame if col not in mapping]
+        unmatched_after = [col for col in after_frame if col not in used_after]
+        if not unmatched_before or not unmatched_after:
+            return mapping
+
         before_sample = spread_sample(before_frame, COLUMN_SCORE_ROW_LIMIT)
         after_sample = spread_sample(after_frame, COLUMN_SCORE_ROW_LIMIT)
-        used_after_columns = set(mapping.values())
-        for before_column in before_sample.columns:
-            if before_column in mapping:
-                continue
+        remaining = {col: KeyProfile.from_column(after_sample[col]) for col in unmatched_after}
+        for before_column in unmatched_before:
+            if not remaining:
+                break
+            profile = KeyProfile.from_column(before_sample[before_column])
             best_after_column = ""
             best_score = 0.0
-            for after_column in after_sample.columns:
-                if after_column in used_after_columns:
-                    continue
-                score = self._column_data_score(before_sample[before_column], after_sample[after_column])
+            for after_column, candidate in remaining.items():
+                score = profile.column_score(candidate)
                 if score > best_score:
                     best_score = score
-                    best_after_column = str(after_column)
+                    best_after_column = after_column
             if best_after_column and best_score >= 0.75:
-                mapping[str(before_column)] = best_after_column
-                used_after_columns.add(best_after_column)
+                mapping[before_column] = best_after_column
+                del remaining[best_after_column]
         return mapping
-
-    def _column_data_score(self, before: pd.Series, after: pd.Series) -> float:
-        before_text = before.to_frame().apply(lambda row: normalize_key_parts(row.tolist()), axis=1)
-        after_text = after.to_frame().apply(lambda row: normalize_key_parts(row.tolist()), axis=1)
-        before_loose = before.to_frame().apply(lambda row: normalize_key_parts(row.tolist(), "loose_numeric"), axis=1)
-        after_loose = after.to_frame().apply(lambda row: normalize_key_parts(row.tolist(), "loose_numeric"), axis=1)
-
-        before_non_blank = before_text[before_text != ""]
-        after_non_blank = after_text[after_text != ""]
-        before_loose_non_blank = before_loose[before_loose != ""]
-        after_loose_non_blank = after_loose[after_loose != ""]
-        if before_non_blank.empty or after_non_blank.empty:
-            return 0.0
-
-        exact_overlap = len(set(before_non_blank).intersection(set(after_non_blank)))
-        exact_denominator = max(min(before_non_blank.nunique(), after_non_blank.nunique()), 1)
-        loose_overlap = len(set(before_loose_non_blank).intersection(set(after_loose_non_blank)))
-        loose_denominator = max(min(before_loose_non_blank.nunique(), after_loose_non_blank.nunique()), 1)
-        overlap_ratio = max(exact_overlap / exact_denominator, (loose_overlap / loose_denominator) * 0.92)
-        completeness = min(
-            len(before_non_blank) / max(len(before), 1),
-            len(after_non_blank) / max(len(after), 1),
-        )
-        uniqueness = 1 - max(duplicate_ratio(before_non_blank), duplicate_ratio(after_non_blank))
-        return 0.55 * overlap_ratio + 0.20 * completeness + 0.25 * uniqueness
 
     def _compare_by_key(
         self,
@@ -339,18 +304,14 @@ class WorkbookDiffEngine:
         after_frame: pd.DataFrame,
         after_aligned: pd.DataFrame,
         before_to_after: dict[str, str],
-        key_columns: tuple[str, ...],
-        key_normalization: str,
+        before_keys: pd.Series,
+        after_keys: pd.Series,
         compare_columns: list[str],
         diff_rows: list[dict[str, Any]],
         row_rows: list[dict[str, Any]],
         comments: list[CellComment],
         progress_callback: ProgressCallback | None = None,
     ) -> None:
-        before_keys = build_key_series(before_frame, key_columns, key_normalization)
-        after_keys = build_key_series(after_aligned, key_columns, key_normalization)
-        if before_keys[before_keys != ""].duplicated().any() or after_keys[after_keys != ""].duplicated().any():
-            raise ValueError("비교 기준열에 중복값이 있습니다. 고유한 기준열이나 복합 키를 선택하세요.")
         before_map = {key: index for index, key in before_keys.items() if key}
         after_map = {key: index for index, key in after_keys.items() if key}
         all_keys = list(dict.fromkeys([*before_map.keys(), *after_map.keys()]))
@@ -496,12 +457,18 @@ class WorkbookDiffEngine:
         for column_index, column in enumerate(compare_columns):
             before_value = before_values[before_index, column_index]
             after_value = after_values[after_index, column_index]
-            if self._same_value(before_value, after_value):
+            # Unchanged strings dominate large CSV comparisons. Other types
+            # still use the display rules (e.g. True and 1 are distinct).
+            if before_value is after_value or (
+                isinstance(before_value, str) and isinstance(after_value, str) and before_value == after_value
+            ):
+                continue
+            before_text = display_value(before_value)
+            after_text = display_value(after_value)
+            if before_text == after_text:
                 continue
             after_column = before_to_after.get(column, column)
             cell_address = f"{after_column}{after_index + 2}"
-            before_text = display_value(before_value)
-            after_text = display_value(after_value)
             diff_rows.append(
                 {
                     "상태": "값 다름",
@@ -526,11 +493,6 @@ class WorkbookDiffEngine:
             return
         comments.append(comment)
 
-    def _same_value(self, before_value: object, after_value: object) -> bool:
-        if is_blank(before_value) and is_blank(after_value):
-            return True
-        return display_value(before_value) == display_value(after_value)
-
 
 class WorkbookDiffReportWriter:
     ADDED_ROW_FILL = "BFDBFE"
@@ -539,21 +501,22 @@ class WorkbookDiffReportWriter:
     def write_xlsx(self, result: WorkbookDiffResult, path: str | Path) -> Path:
         output_path = Path(path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-            self._annotated_after_frame(result).to_excel(writer, sheet_name="후파일_메모", index=False)
-            self._review_frame(result).to_excel(writer, sheet_name="확인사항", index=False)
-            self._apply_comments(writer.book, result)
-            self._apply_row_highlights(writer.book, result)
-            self._style_workbook(writer.book)
+        book = Workbook(write_only=True)
+        sheet = ReportSheet(book, "후파일_메모", self._annotated_after_frame(result))
+        review = ReportSheet(book, "확인사항", self._review_frame(result))
+        self._apply_comments(sheet, result)
+        self._apply_row_highlights(sheet, result)
+        sheet.write(max_width=50)
+        review.write(max_width=50)
+        book.save(output_path)
         return output_path
 
     def _annotated_after_frame(self, result: WorkbookDiffResult) -> pd.DataFrame:
         display_columns = list(result.after_frame.columns) or list(result.before_frame.columns)
-        annotated = result.after_frame.loc[:, display_columns].copy() if display_columns else result.after_frame.copy()
         missing_rows = self._missing_row_records(result, display_columns)
         if not missing_rows:
-            return annotated
-        return pd.concat([annotated, pd.DataFrame(missing_rows, columns=display_columns)], ignore_index=True)
+            return result.after_frame
+        return pd.concat([result.after_frame, pd.DataFrame(missing_rows, columns=display_columns)], ignore_index=True)
 
     def _missing_row_records(self, result: WorkbookDiffResult, display_columns: list[str]) -> list[dict[str, object]]:
         if result.before_frame.empty or result.row_frame.empty:
@@ -778,11 +741,8 @@ class WorkbookDiffReportWriter:
                 rows.append(row)
         return pd.DataFrame(rows)
 
-    def _apply_comments(self, workbook, result: WorkbookDiffResult) -> None:
-        if "후파일_메모" not in workbook.sheetnames:
-            return
-        sheet = workbook["후파일_메모"]
-        column_positions = {cell.value: cell.column for cell in sheet[1]}
+    def _apply_comments(self, sheet: ReportSheet, result: WorkbookDiffResult) -> None:
+        column_positions = sheet.column_positions
         remaining_marks = self._initial_mark_budget(sheet)
         for comment in result.comments:
             if remaining_marks == 0:
@@ -790,26 +750,23 @@ class WorkbookDiffReportWriter:
             column = column_positions.get(comment.column_name)
             if not column:
                 continue
-            cell = sheet.cell(row=comment.row_index + 2, column=column)
+            cell = sheet.annotated_cell(row=comment.row_index + 2, column=column)
             cell.comment = make_comment(comment.message)
             cell.fill = PatternFill("solid", fgColor=comment.fill)
             remaining_marks = self._decrement_mark_budget(remaining_marks)
 
-    def _apply_row_highlights(self, workbook, result: WorkbookDiffResult) -> None:
-        if "후파일_메모" not in workbook.sheetnames:
+    def _apply_row_highlights(self, sheet: ReportSheet, result: WorkbookDiffResult) -> None:
+        if result.row_frame.empty:
             return
-        sheet = workbook["후파일_메모"]
-        data_column_count = sheet.max_column
+        data_column_count = len(sheet.frame.columns)
         remaining_marks = self._initial_mark_budget(sheet)
 
-        for _, row_diff in result.row_frame.iterrows():
+        status = result.row_frame["상태"]
+        for after_row in result.row_frame.loc[status == "전 파일에 없던 행", "후 파일 행"]:
             if remaining_marks == 0:
                 return
-            status = str(row_diff.get("상태", ""))
-            if status != "전 파일에 없던 행":
-                continue
             try:
-                row_number = int(row_diff.get("후 파일 행", ""))
+                row_number = int(after_row)
             except (TypeError, ValueError):
                 continue
             if row_number >= 2:
@@ -823,12 +780,9 @@ class WorkbookDiffReportWriter:
                 remaining_marks = self._decrement_mark_budget(remaining_marks, data_column_count)
 
         appended_row_number = len(result.after_frame) + 2
-        for _, row_diff in result.row_frame.iterrows():
+        for _ in range(int((status == "후 파일에 행 없음").sum())):
             if remaining_marks == 0:
                 return
-            status = str(row_diff.get("상태", ""))
-            if status != "후 파일에 행 없음":
-                continue
             self._mark_row(
                 sheet,
                 appended_row_number,
@@ -842,7 +796,7 @@ class WorkbookDiffReportWriter:
 
     def _mark_row(
         self,
-        sheet,
+        sheet: ReportSheet,
         row_number: int,
         column_count: int,
         fill: str,
@@ -852,41 +806,22 @@ class WorkbookDiffReportWriter:
         row_fill = PatternFill("solid", fgColor=fill)
         strike_font = Font(strike=True) if strikethrough else None
         for column_number in range(1, column_count + 1):
-            cell = sheet.cell(row=row_number, column=column_number)
+            cell = sheet.annotated_cell(row=row_number, column=column_number)
             cell.fill = row_fill
             if strike_font is not None:
                 cell.font = strike_font
-        first_cell = sheet.cell(row=row_number, column=1)
+        first_cell = sheet.annotated_cell(row=row_number, column=1)
         if first_cell.comment is None:
             first_cell.comment = make_comment(message)
 
-    def _initial_mark_budget(self, sheet) -> int | None:
-        cell_count = sheet.max_row * max(sheet.max_column, 1)
+    def _initial_mark_budget(self, sheet: ReportSheet) -> int | None:
+        cell_count = (len(sheet.frame) + 1) * max(len(sheet.frame.columns), 1)
         return LARGE_DIFF_MARK_CELL_LIMIT if cell_count > LARGE_DIFF_MARK_CELL_LIMIT else None
 
     def _decrement_mark_budget(self, remaining_marks: int | None, used_cells: int = 1) -> int | None:
         if remaining_marks is None:
             return None
         return max(remaining_marks - used_cells, 0)
-
-    def _style_workbook(self, workbook) -> None:
-        header_fill = PatternFill("solid", fgColor="1F6F5F")
-        header_font = Font(color="FFFFFF", bold=True)
-        for sheet in workbook.worksheets:
-            sheet.freeze_panes = "A2"
-            if sheet.max_row > 1 and sheet.max_column > 0:
-                sheet.auto_filter.ref = sheet.dimensions
-            for cell in sheet[1]:
-                cell.fill = header_fill
-                cell.font = header_font
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            for column_cells in sheet.iter_cols(max_row=min(sheet.max_row, WIDTH_SCAN_ROW_LIMIT + 1)):
-                max_length = 0
-                column_letter = get_column_letter(column_cells[0].column)
-                for cell in column_cells:
-                    value = "" if cell.value is None else str(cell.value)
-                    max_length = max(max_length, min(len(value), 48))
-                sheet.column_dimensions[column_letter].width = max(10, min(max_length + 2, 50))
 
 
 def write_batch_diffs(

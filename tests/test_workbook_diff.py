@@ -241,3 +241,30 @@ def test_batch_diff_stops_before_writing_when_cancelled(tmp_path):
     with pytest.raises(RuntimeError, match="cancelled"):
         write_batch_diffs([(before, after)], output_dir, progress_callback=cancel)
     assert not list(output_dir.glob("*.xlsx"))
+
+
+def test_renamed_columns_are_scored_once_per_sample_and_ties_follow_sheet_order(monkeypatch):
+    from vhlookup_core.keys import KeyProfile
+
+    before = pd.DataFrame({"가": ["001", "002"], "나": ["u", "v"], "다": ["u", "v"]})
+    after = pd.DataFrame({"X": ["v", "u"], "Y": ["1", "2"], "Z": ["u", "v"]})
+    profiled = []
+    original = KeyProfile.from_column
+
+    def profile(series):
+        profiled.append(series.name)
+        return original(series)
+
+    monkeypatch.setattr(KeyProfile, "from_column", staticmethod(profile))
+    mapping = WorkbookDiffEngine().suggest_column_mapping(before, after)
+    assert mapping == {"가": "Y", "나": "X", "다": "Z"}
+    assert sorted(profiled) == sorted([*before.columns, *after.columns])
+
+
+def test_diff_fast_path_keeps_display_rules_for_mixed_values(tmp_path):
+    before = tmp_path / "before.xlsx"
+    after = tmp_path / "after.xlsx"
+    pd.DataFrame({"id": ["A", "B", "C", "D"], "값": [True, 2, None, "여러   공백"]}).to_excel(before, index=False)
+    pd.DataFrame({"id": ["B", "C", "A", "D"], "값": ["2", "  ", 1, "여러 공백"]}).to_excel(after, index=False)
+    result = WorkbookDiffEngine().compare_files(before, after, key_columns=("id",))
+    assert result.diff_frame[["비교 기준", "전 값", "후 값"]].values.tolist() == [["A", "True", "1"]]
