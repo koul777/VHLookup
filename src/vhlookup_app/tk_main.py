@@ -8,6 +8,7 @@ import traceback
 from numbers import Integral, Real
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from tkinter import BooleanVar, Canvas, END, Listbox, StringVar, Text, Tk, Toplevel, filedialog, messagebox, simpledialog
 from tkinter import ttk
 
@@ -34,10 +35,10 @@ from vhlookup_core import (
     template_usage_frame,
 )
 from vhlookup_core.horizontal import HorizontalTableEngine
+from vhlookup_core.loader import PreviewLoader
 from vhlookup_core.merge import MergeEngine
 from vhlookup_core.keys import review_key_pair
 from vhlookup_core.models import JobResult
-from vhlookup_core.reconciliation import ReconciliationEngine
 from vhlookup_core.settings import SettingsStore
 from vhlookup_core.workbook_diff import write_batch_diffs
 
@@ -62,8 +63,8 @@ def resource_path(relative_path: str) -> Path:
     return base / relative_path
 
 
-def load_table(path: Path, max_rows: int | None = None):
-    loader = ExcelLoader()
+def load_table(path: Path, max_rows: int | None = None, loader: ExcelLoader | None = None):
+    loader = loader or ExcelLoader()
     header_detector = HeaderDetector()
     sheet_detector = SheetDetector(header_detector)
     source = loader.load(path, max_rows=max_rows)
@@ -901,7 +902,8 @@ class LocalApp:
         progress_callback=None,
     ) -> tuple[list[tuple[Path, pd.DataFrame]], dict[str, dict[str, object]]]:
         if progress_callback is None:
-            progress_callback = lambda _percent, _message: None
+            def progress_callback(_percent, _message):
+                pass
 
         tables = []
         total_files = max(len(files), 1)
@@ -1140,10 +1142,7 @@ class LocalApp:
 
     def _confirm_diff_preview(self, before_path: Path, after_path: Path) -> dict[str, object] | None:
         try:
-            before_frame = load_table(before_path, max_rows=PREVIEW_LOAD_ROW_LIMIT)
-            after_frame = load_table(after_path, max_rows=PREVIEW_LOAD_ROW_LIMIT)
-            engine = WorkbookDiffEngine()
-            auto_mapping = engine.suggest_column_mapping(before_frame, after_frame)
+            engine = WorkbookDiffEngine(loader=PreviewLoader())
             initial_result = engine.compare_files(
                 before_path,
                 after_path,
@@ -1153,8 +1152,9 @@ class LocalApp:
             messagebox.showerror(APP_TITLE, f"미리보기를 만들 수 없습니다.\n{exc}")
             return None
 
-        before_columns = [str(column) for column in before_frame.columns]
-        after_columns = [str(column) for column in after_frame.columns]
+        auto_mapping = initial_result.before_to_after
+        before_columns = [str(column) for column in initial_result.before_frame.columns]
+        after_columns = [str(column) for column in initial_result.after_frame.columns]
         variables: dict[str, StringVar] = {}
         result: dict[str, object] | None = None
 
@@ -1209,7 +1209,7 @@ class LocalApp:
 
         def refresh_preview() -> None:
             try:
-                preview_result = WorkbookDiffEngine().compare_files(
+                preview_result = engine.compare_files(
                     before_path,
                     after_path,
                     column_mapping_override=current_mapping(),
@@ -1263,6 +1263,8 @@ class LocalApp:
 
         auto_key_label = "(자동 추천)"
         files: list[Path] = []
+        preview_loader = PreviewLoader()
+        preview_engine = ConsolidationEngine(loader=preview_loader)
         merge_mode = StringVar(value="auto")
         mode_status = StringVar(value="자동 선택: 파일을 올리면 행/열 합치기를 추천합니다.")
         key_choice = StringVar(value=auto_key_label)
@@ -1289,12 +1291,15 @@ class LocalApp:
             for index, file in enumerate(files, start=1):
                 file_list.insert(END, f"{index}. {file}")
 
+        def preview_columns(file: Path) -> list[str]:
+            table = load_table(file, max_rows=PREVIEW_LOAD_ROW_LIMIT, loader=preview_loader)
+            return list(table.columns)
+
         def refresh_key_options() -> None:
             options = [auto_key_label]
             if files:
                 try:
-                    first_table = load_table(files[0], max_rows=PREVIEW_LOAD_ROW_LIMIT)
-                    options.extend(str(column) for column in first_table.columns)
+                    options.extend(preview_columns(files[0]))
                 except Exception:
                     pass
             key_combo.configure(values=options)
@@ -1313,12 +1318,12 @@ class LocalApp:
                 if file_path not in files:
                     files.append(file_path)
             refresh_files()
-            refresh_key_options()
             refresh_preview()
 
         def clear_files() -> None:
             nonlocal manual_row_mappings, manual_column_plans
             files.clear()
+            preview_loader.clear()
             manual_row_mappings = None
             manual_column_plans = None
             refresh_files()
@@ -1400,15 +1405,13 @@ class LocalApp:
                 return selected
             if len(files) < 2:
                 return "rows"
-            return ConsolidationEngine().recommend_merge_mode(
+            return preview_engine.recommend_merge_mode(
                 files,
                 max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
                 progress_callback=progress_callback,
             )
 
-        def build_preview_payload(progress_callback=None) -> tuple[pd.DataFrame, str | None]:
-            if progress_callback is None:
-                progress_callback = lambda _percent, _message: None
+        def build_preview_payload(progress_callback) -> tuple[pd.DataFrame, str | None]:
             if not files:
                 return pd.DataFrame([{"안내": "파일 올리기를 눌러 합칠 파일을 선택하세요."}]), None
             progress_callback(2, "파일 탑재 미리보기 준비 중")
@@ -1416,7 +1419,7 @@ class LocalApp:
             preview_progress = scaled_progress(progress_callback, 38, 94)
             key_column = selected_key_column()
             if mode == "columns":
-                result = ConsolidationEngine().merge_files_by_columns(
+                result = preview_engine.merge_files_by_columns(
                     files,
                     merge_plans_by_file=manual_column_plans,
                     max_rows_per_file=PREVIEW_LOAD_ROW_LIMIT,
@@ -1424,7 +1427,7 @@ class LocalApp:
                     progress_callback=preview_progress,
                 )
             else:
-                result = ConsolidationEngine().consolidate_files(
+                result = preview_engine.consolidate_files(
                     files,
                     template=None,
                     saved_mappings_by_file=manual_row_mappings,
@@ -1457,6 +1460,7 @@ class LocalApp:
 
             def apply_preview(payload) -> None:
                 preview, mode = payload
+                refresh_key_options()
                 if mode:
                     mode_status.set("자동 선택 결과: 열 합치기" if mode == "columns" else "자동 선택 결과: 행 합치기")
                 else:
@@ -1496,10 +1500,10 @@ class LocalApp:
             name = simpledialog.askstring("열 합치기 설정 저장", "설정 이름", parent=dialog)
             if not name or not name.strip():
                 return
-            base_columns = list(load_table(files[0], max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+            base_columns = preview_columns(files[0])
             plans = []
             for file in files[1:]:
-                source_columns = list(load_table(file, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
+                source_columns = preview_columns(file)
                 plan = manual_column_plans.get(str(file.resolve()))
                 if not plan:
                     messagebox.showwarning(APP_TITLE, f"{file.name}의 설정을 찾지 못했습니다.", parent=dialog)
@@ -1519,12 +1523,12 @@ class LocalApp:
                 messagebox.showwarning(APP_TITLE, "파일을 2개 이상 올리고 저장된 설정을 선택해주세요.", parent=dialog)
                 return
             plans = saved.get("plans", [])
-            if len(plans) != len(files) - 1 or list(load_table(files[0], max_rows=PREVIEW_LOAD_ROW_LIMIT).columns) != saved.get("base_columns"):
+            if len(plans) != len(files) - 1 or preview_columns(files[0]) != saved.get("base_columns"):
                 messagebox.showwarning(APP_TITLE, "파일 수 또는 기준 파일의 컬럼 구성이 저장된 설정과 다릅니다.", parent=dialog)
                 return
             restored = {}
             for file, entry in zip(files[1:], plans):
-                if list(load_table(file, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns) != entry.get("source_columns"):
+                if preview_columns(file) != entry.get("source_columns"):
                     messagebox.showwarning(APP_TITLE, f"{file.name}의 컬럼 구성이 저장된 설정과 다릅니다.", parent=dialog)
                     return
                 restored[str(file.resolve())] = entry["plan"]
@@ -1851,12 +1855,8 @@ class LocalApp:
             settings = current_preview_settings()
             for before_path, after_path in batch_pairs:
                 try:
-                    before_columns = set(load_table(before_path, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
-                    after_columns = set(load_table(after_path, max_rows=PREVIEW_LOAD_ROW_LIMIT).columns)
-                    if any(key not in before_columns for key in settings["key_columns"]):
-                        raise ValueError("저장된 비교 기준열이 없습니다.")
-                    if any(key not in before_columns or value not in after_columns for key, value in settings["mapping"].items()):
-                        raise ValueError("저장된 컬럼 매칭이 현재 파일과 다릅니다.")
+                    # compare_files validates explicit mappings and keys using
+                    # the same two frames it reads for the preview.
                     sample = WorkbookDiffEngine().compare_files(
                         before_path, after_path,
                         column_mapping_override=settings["mapping"],
@@ -2883,8 +2883,17 @@ class LocalApp:
 def main() -> int:
     if "--smoke" in sys.argv:
         samples = resource_path("samples/public_admin")
-        if not samples.exists():
-            raise SystemExit(f"sample data missing: {samples}")
+        source = samples / "08_sheet_merge" / "monthly_budget_sheets.xlsx"
+        frame, _ = AdminWorkbookTools().prepare_merged_sheets(source)
+        # Exercise large-sheet writing as well as the bundled native reader.
+        from vhlookup_core.report_sheet import FAST_SHEET_MIN_CELLS
+
+        frame = pd.concat([frame] * (FAST_SHEET_MIN_CELLS // frame.size + 1), ignore_index=True)
+        with TemporaryDirectory(prefix="vhlookup-smoke-") as temp:
+            output = ReportWriter().write_xlsx(JobResult(frame), Path(temp) / "sample.xlsx")
+            engine = "calamine" if getattr(sys, "frozen", False) else "openpyxl"
+            saved = pd.read_excel(output, engine=engine, sheet_name="결과", dtype=object)
+            pd.testing.assert_frame_equal(saved, frame, check_dtype=False)
         return 0
     root = Tk()
     LocalApp(root)
