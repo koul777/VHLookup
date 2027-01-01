@@ -24,7 +24,7 @@ if not exist "%BUILD_PY%" (
 
 echo Installing build dependencies...
 "%BUILD_PY%" -m pip install --disable-pip-version-check --upgrade pip >nul
-"%BUILD_PY%" -m pip install --disable-pip-version-check pyinstaller pandas openpyxl >nul
+"%BUILD_PY%" -m pip install --disable-pip-version-check pyinstaller "pandas>=2.2" "openpyxl>=3.1" "python-calamine>=0.3" "lxml>=4.9" >nul
 if errorlevel 1 (
   echo Failed to install build dependencies.
   pause
@@ -39,6 +39,7 @@ echo Building %EXE_NAME%.exe...
   --onefile ^
   --name %EXE_NAME% ^
   --paths "%CD%\src" ^
+  --copy-metadata python-calamine ^
   --add-data "%CD%\samples;samples" ^
   --exclude-module PySide6 ^
   --exclude-module PyQt5 ^

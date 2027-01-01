@@ -9,8 +9,10 @@ description = "Local-only Excel matching, lookup, consolidation, and horizontal-
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "pandas>=2.0",
+  "pandas>=2.2",
   "openpyxl>=3.1",
+  "lxml>=4.9",
+  "python-calamine>=0.3",
 ]
 
 [project.optional-dependencies]

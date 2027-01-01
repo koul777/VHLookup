@@ -24,6 +24,8 @@ class SheetDetector:
     def select(self, source: WorkbookSource) -> SheetData:
         if not source.sheets:
             raise ValueError(f"No sheets found in {source.path}")
+        if len(source.sheets) == 1:
+            return source.sheets[0]
         profiles = ((self.profile(sheet), sheet) for sheet in source.sheets)
         return max(
             profiles,
