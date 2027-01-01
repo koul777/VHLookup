@@ -7,6 +7,18 @@ from openpyxl import load_workbook
 from vhlookup_core.workbook_diff import WorkbookDiffEngine, WorkbookDiffReportWriter, write_batch_diffs
 
 
+def test_profile_matching_preserves_existing_columns_and_does_not_leak_between_sheets():
+    engine = WorkbookDiffEngine()
+    left = pd.DataFrame({"구분": ["고정"] * 5, "이전": ["001", "002", "003", "004", None]})
+    right = pd.DataFrame({"분류": ["고정"] * 5, "후보": ["4", "3", "2", "1", None]})
+    fixed = {"구분": "분류"}
+    compare = engine._with_data_overlap_column_mapping
+    assert compare(left, right, fixed.copy()) == {**fixed, "이전": "후보"}
+    right["후보"] = ["8", "9", "10", "11", None]
+    assert compare(left, right, fixed.copy()) == fixed
+    assert compare(left, right.assign(후보=[None] * 5), fixed.copy()) == fixed
+
+
 def test_workbook_diff_writes_comments_on_changed_after_cells(tmp_path):
     before = tmp_path / "before.xlsx"
     after = tmp_path / "after.xlsx"

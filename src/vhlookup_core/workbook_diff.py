@@ -14,7 +14,7 @@ from openpyxl.utils import get_column_letter
 from vhlookup_core.excel_comments import make_comment
 from vhlookup_core.excel_output import workbook_writer, write_frame
 from vhlookup_core.header import HeaderDetector
-from vhlookup_core.keys import KeyRecommender, build_key_series, counts_rows, duplicate_ratio, separator_twins, spread_sample
+from vhlookup_core.keys import KeyRecommender, build_key_series, counts_rows, separator_twins, spread_sample
 from vhlookup_core.loader import ExcelLoader
 from vhlookup_core.mapper import ColumnMapper, names_conflict, numbers_differ
 from vhlookup_core.models import SheetData
@@ -492,15 +492,24 @@ class WorkbookDiffEngine:
         before_sample = spread_sample(before_frame, COLUMN_SCORE_ROW_LIMIT)
         after_sample = spread_sample(after_frame, COLUMN_SCORE_ROW_LIMIT)
         used_after_columns = set(mapping.values())
+        # A column can be compared many times. Keep profiles local to this pair
+        # of sheets so the next workbook never reuses a previous file's data.
+        profiler = KeyRecommender()
+        after_profiles = {}
         for before_column in before_sample.columns:
             if before_column in mapping:
                 continue
             best_after_column = ""
             best_score = 0.0
+            before_profile = None
             for after_column in after_sample.columns:
                 if after_column in used_after_columns or names_conflict(before_column, after_column):
                     continue
-                score = self._column_data_score(before_sample[before_column], after_sample[after_column])
+                if before_profile is None:
+                    before_profile = profiler._column_profile(before_sample[before_column].astype(object))
+                if after_column not in after_profiles:
+                    after_profiles[after_column] = profiler._column_profile(after_sample[after_column].astype(object))
+                score = profiler._single_column_data_score(before_profile, after_profiles[after_column])
                 if score > best_score:
                     best_score = score
                     best_after_column = str(after_column)
@@ -508,31 +517,6 @@ class WorkbookDiffEngine:
                 mapping[str(before_column)] = best_after_column
                 used_after_columns.add(best_after_column)
         return mapping
-
-    def _column_data_score(self, before: pd.Series, after: pd.Series) -> float:
-        before_text = before.to_frame().apply(lambda row: normalize_key_parts(row.tolist()), axis=1)
-        after_text = after.to_frame().apply(lambda row: normalize_key_parts(row.tolist()), axis=1)
-        before_loose = before.to_frame().apply(lambda row: normalize_key_parts(row.tolist(), "loose_numeric"), axis=1)
-        after_loose = after.to_frame().apply(lambda row: normalize_key_parts(row.tolist(), "loose_numeric"), axis=1)
-
-        before_non_blank = before_text[before_text != ""]
-        after_non_blank = after_text[after_text != ""]
-        before_loose_non_blank = before_loose[before_loose != ""]
-        after_loose_non_blank = after_loose[after_loose != ""]
-        if before_non_blank.empty or after_non_blank.empty:
-            return 0.0
-
-        exact_overlap = len(set(before_non_blank).intersection(set(after_non_blank)))
-        exact_denominator = max(min(before_non_blank.nunique(), after_non_blank.nunique()), 1)
-        loose_overlap = len(set(before_loose_non_blank).intersection(set(after_loose_non_blank)))
-        loose_denominator = max(min(before_loose_non_blank.nunique(), after_loose_non_blank.nunique()), 1)
-        overlap_ratio = max(exact_overlap / exact_denominator, (loose_overlap / loose_denominator) * 0.92)
-        completeness = min(
-            len(before_non_blank) / max(len(before), 1),
-            len(after_non_blank) / max(len(after), 1),
-        )
-        uniqueness = 1 - max(duplicate_ratio(before_non_blank), duplicate_ratio(after_non_blank))
-        return 0.55 * overlap_ratio + 0.20 * completeness + 0.25 * uniqueness
 
     def _compare_by_key(
         self,
