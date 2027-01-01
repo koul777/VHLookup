@@ -1,3 +1,4 @@
+from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
@@ -5,7 +6,7 @@ from openpyxl import load_workbook
 
 from vhlookup_core.consolidation import ConsolidationEngine
 from vhlookup_core.horizontal import HorizontalTableEngine
-from vhlookup_core.models import JobResult
+from vhlookup_core.models import JobResult, ValidationIssue
 from vhlookup_core.report import (
     ReportWriter,
     SHEET_REVIEW,
@@ -365,3 +366,63 @@ def test_privacy_scanner_flags_sensitive_columns_without_values():
     assert "1900/01/01" not in serialized
     assert "93년8월11일" not in serialized
     assert "930811" not in serialized
+
+
+def test_streamed_report_retains_dimensions_types_and_overlapping_marks(tmp_path):
+    output = tmp_path / "typed.xlsx"
+    stamp = datetime(2026, 1, 2, 15, 30)
+    frame = pd.DataFrame({
+        "성명": ["홍길동", None],
+        "사번": ["001", "002"],
+        "금액": [12.5, pd.NA],
+        "일자": [stamp, pd.NaT],
+        "확인": [True, False],
+        "계산": ["=C2+1", ""],
+    })
+    issues = [
+        ValidationIssue("required_value_missing", "확인", severity="error", row_number=2, column_name="성명"),
+        ValidationIssue("required_value_missing", "확인", severity="error", row_number=3, column_name="금액"),
+    ]
+    ReportWriter().write_xlsx(JobResult(frame, issues), output)
+    book = load_workbook(output, read_only=True)
+    try:
+        assert book[SHEET_RESULT].calculate_dimension() == "A1:F3"
+    finally:
+        book.close()
+    sheet = load_workbook(output)[SHEET_RESULT]
+    assert sheet.freeze_panes == "A2"
+    assert sheet.auto_filter.ref == "A1:F3"
+    assert sheet["B1"].font.bold and sheet["B1"].border.left.style == "thin"
+    assert sheet["B2"].value == "001"
+    assert sheet["C2"].value == 12.5
+    assert sheet["D2"].value == stamp
+    assert sheet["E2"].value is True
+    assert sheet["F2"].data_type == "f"
+    assert sheet["D3"].value is None and sheet["E3"].value is False
+    assert "개인정보 의심" in sheet["A2"].comment.text
+    assert sheet["A2"].fill.fgColor.rgb.endswith("FCA5A5")
+    assert sheet["A3"].comment is None
+    assert sheet["C3"].value is None and "필수값 누락" in sheet["C3"].comment.text
+
+
+def test_privacy_scan_counts_repeated_values_and_skips_missing_cells():
+    frame = pd.DataFrame({"비고": ["sample@example.org"] * 7 + [None, pd.NA, "", "기타"]})
+    records = PrivacyScanner().scan_frame(frame)
+    assert [(r["점검 유형"], r["감지 건수"]) for r in records] == [("이메일 패턴", 7)]
+
+
+def test_validation_issue_indices_follow_sorted_rows_and_optional_file_metadata():
+    frame = pd.DataFrame({
+        "원본 파일명": ["B", "A", "A", "B"],
+        "원본 시트명": ["1월", "2월", "1월", "1월"],
+        "원본 행 번호": [3, 2, 2, 2],
+    })
+    issues = [
+        ValidationIssue("invalid", "확인", file_name="A", sheet_name="1월", row_number=2),
+        ValidationIssue("invalid", "확인", file_name="A", row_number=2),
+        ValidationIssue("invalid", "확인", row_number=2),
+        ValidationIssue("invalid", "확인", row_number=2, details={"result_indices": [0]}),
+        ValidationIssue("invalid", "확인", row_number=7),
+    ]
+    annotated = ConsolidationEngine()._attach_result_indices(frame, issues)
+    assert [i.details.get("result_indices") for i in annotated] == [[2], [1, 2], [1, 2, 3], [0], None]

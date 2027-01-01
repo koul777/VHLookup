@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
@@ -126,9 +127,11 @@ class PrivacyScanner:
     def _scan_patterns(self, frame: pd.DataFrame) -> list[dict[str, Any]]:
         records = []
         for column in frame.columns:
-            values = frame[column].map(display_value)
+            # Repeated labels (e.g. after a wide-to-long conversion) need one
+            # pattern check per distinct display value, but every hit counts.
+            values = Counter(map(display_value, frame[column]))
             for category, severity, pattern, message in PATTERN_RULES:
-                count = int(values.map(lambda value: bool(value and pattern.search(value))).sum())
+                count = sum(n for value, n in values.items() if value and pattern.search(value))
                 if count:
                     records.append(
                         {

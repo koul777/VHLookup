@@ -4,12 +4,13 @@ import json
 from pathlib import Path
 
 import pandas as pd
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from openpyxl import Workbook
+from openpyxl.styles import PatternFill
 
 from vhlookup_core.excel_comments import make_comment
 from vhlookup_core.models import JobResult
 from vhlookup_core.privacy import PrivacyScanner
+from vhlookup_core.report_sheet import ReportSheet
 
 
 SHEET_GUIDE = "먼저확인"
@@ -22,7 +23,6 @@ SHEET_MAPPING = "매핑표"
 SHEET_AUTO_EVIDENCE = "자동추천근거"
 SHEET_PRIVACY = "개인정보점검"
 
-WIDTH_SCAN_ROW_LIMIT = 200
 LARGE_RESULT_CELL_THRESHOLD = 200_000
 LARGE_RESULT_MARK_CELL_LIMIT = 20_000
 
@@ -109,21 +109,19 @@ class ReportWriter:
     ) -> Path:
         output_path = Path(path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-            result.result_frame.to_excel(writer, sheet_name=SHEET_RESULT, index=False)
-            privacy_records = result.privacy_records or (
-                PrivacyScanner().scan_frame(result.result_frame) if include_privacy_scan else []
-            )
-            self._review_frame(result, privacy_records, include_sensitive_details).to_excel(
-                writer, sheet_name=SHEET_REVIEW, index=False
-            )
-            self._style_workbook(writer.book)
-            if mark_result_cells:
-                cell_count = len(result.result_frame) * max(len(result.result_frame.columns), 1)
-                max_marked_cells = (
-                    LARGE_RESULT_MARK_CELL_LIMIT if cell_count > LARGE_RESULT_CELL_THRESHOLD else None
-                )
-                self._mark_result_sheet(writer.book, result, privacy_records, max_marked_cells=max_marked_cells)
+        privacy_records = result.privacy_records or (
+            PrivacyScanner().scan_frame(result.result_frame) if include_privacy_scan else []
+        )
+        book = Workbook(write_only=True)
+        sheet = ReportSheet(book, SHEET_RESULT, result.result_frame)
+        review = ReportSheet(book, SHEET_REVIEW, self._review_frame(result, privacy_records, include_sensitive_details))
+        if mark_result_cells:
+            cell_count = len(result.result_frame) * max(len(result.result_frame.columns), 1)
+            max_marked_cells = LARGE_RESULT_MARK_CELL_LIMIT if cell_count > LARGE_RESULT_CELL_THRESHOLD else None
+            self._mark_result_sheet(sheet, result, privacy_records, max_marked_cells=max_marked_cells)
+        sheet.write(max_width=44)
+        review.write(max_width=44)
+        book.save(output_path)
         return output_path
 
     def _review_frame(
@@ -334,16 +332,12 @@ class ReportWriter:
         if issue.row_number is None:
             return []
 
-        mask = pd.Series(True, index=frame.index)
-        matched_by_tracking = False
         if "원본 행 번호" in frame.columns:
-            mask &= frame["원본 행 번호"].astype(str) == str(issue.row_number)
-            matched_by_tracking = True
-        if issue.file_name and "원본 파일명" in frame.columns:
-            mask &= frame["원본 파일명"].astype(str) == str(issue.file_name)
-        if issue.sheet_name and "원본 시트명" in frame.columns:
-            mask &= frame["원본 시트명"].astype(str) == str(issue.sheet_name)
-        if matched_by_tracking:
+            mask = frame["원본 행 번호"].astype(str) == str(issue.row_number)
+            if issue.file_name and "원본 파일명" in frame.columns:
+                mask &= frame["원본 파일명"].astype(str) == str(issue.file_name)
+            if issue.sheet_name and "원본 시트명" in frame.columns:
+                mask &= frame["원본 시트명"].astype(str) == str(issue.sheet_name)
             indices = [int(index) for index in frame.index[mask]]
             if indices:
                 return indices
@@ -363,21 +357,18 @@ class ReportWriter:
 
     def _mark_result_sheet(
         self,
-        workbook,
+        sheet: ReportSheet,
         result: JobResult,
         privacy_records: list[dict[str, object]],
         max_marked_cells: int | None = None,
     ) -> None:
-        if SHEET_RESULT not in workbook.sheetnames:
-            return
-        sheet = workbook[SHEET_RESULT]
         privacy_fill = PatternFill("solid", fgColor="FDE68A")
         remaining_marks = max_marked_cells
 
         for record in privacy_records:
             if remaining_marks == 0:
                 return
-            column_index = self._find_column_index(sheet, str(record.get("컬럼명", "")))
+            column_index = sheet.column_positions.get(str(record.get("컬럼명", "")))
             if column_index is None:
                 continue
             message = (
@@ -406,36 +397,18 @@ class ReportWriter:
                 f"조치: {ISSUE_ACTIONS.get(issue.issue_type, '원본 자료와 매핑 설정을 확인하세요.')}"
             )
             if indices:
+                columns = [sheet.column_positions[name] for name in columns_to_mark if name in sheet.column_positions]
+                issue_fill = self._fill_for_issue(issue)
                 for index in indices:
-                    excel_row = int(index) + 2
-                    issue_fill = self._fill_for_issue(issue)
-                    if columns_to_mark:
-                        marked = False
-                        for column_name in columns_to_mark:
-                            if remaining_marks == 0:
-                                return
-                            column_index = self._find_column_index(sheet, column_name)
-                            if column_index is None:
-                                continue
-                            if self._mark_cell(sheet.cell(row=excel_row, column=column_index), issue_fill, message):
-                                remaining_marks = self._decrement_mark_budget(remaining_marks)
-                            marked = True
-                        if marked:
-                            continue
-                    if issue.column_name:
-                        column_index = self._find_column_index(sheet, issue.column_name)
-                        if column_index is not None:
-                            if self._mark_cell(sheet.cell(row=excel_row, column=column_index), issue_fill, message):
-                                remaining_marks = self._decrement_mark_budget(remaining_marks)
-                            continue
-                    for cell in sheet[excel_row]:
+                    for column in columns or range(1, len(sheet.frame.columns) + 1):
                         if remaining_marks == 0:
                             return
-                        if self._mark_cell(cell, issue_fill, message):
-                            remaining_marks = self._decrement_mark_budget(remaining_marks)
+                        cell = sheet.annotated_cell(index + 2, column)
+                        self._mark_cell(cell, issue_fill, message)
+                        remaining_marks = self._decrement_mark_budget(remaining_marks)
                 continue
             if issue.column_name:
-                column_index = self._find_column_index(sheet, issue.column_name)
+                column_index = sheet.column_positions.get(issue.column_name)
                 if column_index is not None:
                     remaining_marks = self._mark_column(
                         sheet,
@@ -488,7 +461,7 @@ class ReportWriter:
 
     def _mark_column(
         self,
-        sheet,
+        sheet: ReportSheet,
         column_index: int,
         fill: PatternFill,
         message: str,
@@ -497,15 +470,15 @@ class ReportWriter:
     ) -> int | None:
         if remaining_marks == 0:
             return remaining_marks
-        if self._mark_cell(sheet.cell(row=1, column=column_index), fill, message):
-            remaining_marks = self._decrement_mark_budget(remaining_marks)
+        self._mark_cell(sheet.annotated_cell(1, column_index), fill, message)
+        remaining_marks = self._decrement_mark_budget(remaining_marks)
         comments_left = max_cell_comments
-        for row_index in range(2, sheet.max_row + 1):
+        for row_index, value in enumerate(sheet.frame.iloc[:, column_index - 1], 2):
             if remaining_marks == 0:
                 break
-            cell = sheet.cell(row=row_index, column=column_index)
-            if cell.value in (None, ""):
+            if pd.isna(value) or value == "":
                 continue
+            cell = sheet.annotated_cell(row_index, column_index)
             cell.fill = fill
             remaining_marks = self._decrement_mark_budget(remaining_marks)
             if comments_left > 0 and cell.comment is None:
@@ -513,38 +486,12 @@ class ReportWriter:
                 comments_left -= 1
         return remaining_marks
 
-    def _mark_cell(self, cell, fill: PatternFill, message: str) -> bool:
+    def _mark_cell(self, cell, fill: PatternFill, message: str) -> None:
         cell.fill = fill
         if cell.comment is None:
             cell.comment = make_comment(message)
-        return True
 
     def _decrement_mark_budget(self, remaining_marks: int | None) -> int | None:
         if remaining_marks is None:
             return None
         return max(remaining_marks - 1, 0)
-
-    def _find_column_index(self, sheet, column_name: str) -> int | None:
-        for cell in sheet[1]:
-            if str(cell.value) == column_name:
-                return int(cell.column)
-        return None
-
-    def _style_workbook(self, workbook) -> None:
-        header_fill = PatternFill("solid", fgColor="1F6F5F")
-        header_font = Font(color="FFFFFF", bold=True)
-        for sheet in workbook.worksheets:
-            sheet.freeze_panes = "A2"
-            if sheet.max_row > 1 and sheet.max_column > 0:
-                sheet.auto_filter.ref = sheet.dimensions
-            for cell in sheet[1]:
-                cell.fill = header_fill
-                cell.font = header_font
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            for column_cells in sheet.iter_cols(max_row=min(sheet.max_row, WIDTH_SCAN_ROW_LIMIT + 1)):
-                max_length = 0
-                column_letter = get_column_letter(column_cells[0].column)
-                for cell in column_cells:
-                    value = "" if cell.value is None else str(cell.value)
-                    max_length = max(max_length, min(len(value), 42))
-                sheet.column_dimensions[column_letter].width = max(10, min(max_length + 2, 44))

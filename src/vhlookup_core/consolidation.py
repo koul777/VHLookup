@@ -630,37 +630,35 @@ class ConsolidationEngine:
     ) -> list[ValidationIssue]:
         if result.empty:
             return issues
-        annotated: list[ValidationIssue] = []
+        # Most issues specify all three fields. Build each needed index once,
+        # preserving the order of rows in the (possibly sorted) result.
+        lookups: dict[tuple[str, ...], dict[tuple[str, ...], list[int]]] = {}
+        matches: list[list[int] | None] = []
         for issue in issues:
-            if isinstance(issue.details, dict) and "result_indices" in issue.details:
-                annotated.append(issue)
+            if issue.row_number is None or "result_indices" in issue.details:
+                matches.append(None)
                 continue
-            indices = self._matching_tracking_indices(result, issue)
-            if not indices:
-                annotated.append(issue)
-                continue
-            details = dict(issue.details)
-            details["result_indices"] = indices
-            annotated.append(replace(issue, details=details))
-        return annotated
+            fields = {"원본 행 번호": issue.row_number}
+            if issue.file_name:
+                fields["원본 파일명"] = issue.file_name
+            if issue.sheet_name:
+                fields["원본 시트명"] = issue.sheet_name
+            columns = tuple(column for column in fields if column in result)
+            key = tuple(str(fields[column]) for column in columns)
+            matches.append(lookups.setdefault(columns, {}).setdefault(key, []) if columns else None)
 
-    def _matching_tracking_indices(self, result: pd.DataFrame, issue: ValidationIssue) -> list[int]:
-        if issue.row_number is None:
-            return []
-        mask = pd.Series(True, index=result.index)
-        matched = False
-        if "원본 행 번호" in result.columns:
-            mask &= result["원본 행 번호"].astype(str) == str(issue.row_number)
-            matched = True
-        if issue.file_name and "원본 파일명" in result.columns:
-            mask &= result["원본 파일명"].astype(str) == str(issue.file_name)
-            matched = True
-        if issue.sheet_name and "원본 시트명" in result.columns:
-            mask &= result["원본 시트명"].astype(str) == str(issue.sheet_name)
-            matched = True
-        if not matched:
-            return []
-        return [int(index) for index in result.index[mask]]
+        # Store positions only for rows that actually have a reported issue.
+        for columns, lookup in lookups.items():
+            rows = result.loc[:, list(columns)].astype(str).itertuples(index=False, name=None)
+            for index, values in zip(result.index, rows):
+                indices = lookup.get(values)
+                if indices is not None:
+                    indices.append(int(index))
+
+        return [
+            replace(issue, details={**issue.details, "result_indices": indices}) if indices else issue
+            for issue, indices in zip(issues, matches)
+        ]
 
     def _append_columns_by_position(
         self,
