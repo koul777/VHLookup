@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -16,6 +17,7 @@ from vhlookup_core.header import HeaderDetector
 from vhlookup_core.loader import ExcelLoader
 from vhlookup_core.models import JobResult
 from vhlookup_core.normalization import is_blank, normalize_header
+from vhlookup_core.report_sheet import ReportSheet
 from vhlookup_core.sheet import SheetDetector
 
 
@@ -215,8 +217,7 @@ class AdminWorkbookTools:
 
     def list_sheet_names(self, path: str | Path) -> tuple[str, ...]:
         """Return workbook sheet names in their original order."""
-        source = self.loader.load(path, max_rows=1)
-        return tuple(sheet.name for sheet in source.sheets)
+        return self.loader.sheet_names(path)
 
     def prepare_merged_sheets(
         self,
@@ -226,9 +227,15 @@ class AdminWorkbookTools:
         include_source_sheet: bool | None = True,
     ) -> tuple[pd.DataFrame, dict[str, Any]]:
         """Stack selected sheets vertically, aligning columns by normalized header."""
-        source = self.loader.load(path, max_rows=max_rows)
+        selected = tuple(dict.fromkeys(str(name) for name in sheet_names)) if sheet_names is not None else None
+        if selected == ():
+            raise ValueError("합칠 시트를 하나 이상 선택하세요.")
+        if selected is None:
+            source = self.loader.load(path, max_rows=max_rows)
+        else:
+            source = self.loader.load(path, max_rows=max_rows, sheet_names=selected)
         available_names = tuple(sheet.name for sheet in source.sheets)
-        requested_names = tuple(dict.fromkeys(str(name) for name in sheet_names)) if sheet_names is not None else available_names
+        requested_names = selected or available_names
         missing_names = [name for name in requested_names if name not in available_names]
         if missing_names:
             raise KeyError(f"시트를 찾지 못했습니다: {', '.join(missing_names)}")
@@ -236,7 +243,7 @@ class AdminWorkbookTools:
             raise ValueError("합칠 시트를 하나 이상 선택하세요.")
 
         requested = set(requested_names)
-        prepared: list[tuple[str, pd.DataFrame, dict[str, Any]]] = []
+        prepared: list[tuple[str, pd.DataFrame]] = []
         skipped_names: list[str] = []
         canonical_columns: dict[str, str] = {}
         sheet_details: list[dict[str, Any]] = []
@@ -246,7 +253,7 @@ class AdminWorkbookTools:
                 continue
             detection = self.header_detector.detect(sheet)
             table = self.header_detector.apply(sheet, detection)
-            cleaned = self._clean_frame(table).reset_index(drop=True)
+            cleaned = self._clean_frame(table)
             cleaned.columns = self._unique_column_names(cleaned.columns)
             if cleaned.empty or len(cleaned.columns) == 0:
                 skipped_names.append(sheet.name)
@@ -273,8 +280,8 @@ class AdminWorkbookTools:
                     canonical = display_name
                 rename_map[display_name] = canonical
                 used_in_sheet.add(canonical)
-            cleaned = cleaned.rename(columns=rename_map)
-            prepared.append((sheet.name, cleaned, {"detection": detection}))
+            cleaned.rename(columns=rename_map, inplace=True)
+            prepared.append((sheet.name, cleaned))
             sheet_details.append(
                 {
                     "sheet_name": sheet.name,
@@ -290,18 +297,15 @@ class AdminWorkbookTools:
         if not prepared:
             raise ValueError("선택한 시트에 합칠 데이터 행이 없습니다.")
 
-        source_sheet_column = self._source_sheet_column_name(frame for _, frame, _ in prepared)
+        source_sheet_column = self._source_sheet_column_name(frame for _, frame in prepared)
         should_add_source = include_source_sheet is True or (include_source_sheet is None and len(prepared) > 1)
-        frames: list[pd.DataFrame] = []
-        for sheet_name, frame, _details in prepared:
-            current = frame.copy()
-            if should_add_source:
-                current.insert(0, source_sheet_column, sheet_name)
-            frames.append(current)
-        merged = pd.concat(frames, ignore_index=True, sort=False)
-        merged = self._clean_frame(merged).reset_index(drop=True)
+        # Each table is already cleaned. Only the inserted sheet name needs trimming.
+        if should_add_source:
+            for sheet_name, frame in prepared:
+                frame.insert(0, source_sheet_column, sheet_name.strip())
+        merged = pd.concat([frame for _, frame in prepared], ignore_index=True, sort=False)
 
-        included_names = tuple(name for name, _frame, _details in prepared)
+        included_names = tuple(name for name, _ in prepared)
         metadata = {
             "file_name": Path(path).name,
             "sheet_name": ", ".join(included_names),
@@ -329,11 +333,11 @@ class AdminWorkbookTools:
         self._emit_progress(progress_callback, 70, f"{metadata['sheet_count']}개 시트 합치는 중")
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            merged.to_excel(writer, sheet_name="합친결과", index=False)
-            self._sheet_merge_review_frame(metadata).to_excel(writer, sheet_name="확인사항", index=False)
-            self._emit_progress(progress_callback, 90, "결과 엑셀 서식 적용 중")
-            self._style_workbook(writer.book)
+        book = Workbook(write_only=True)
+        ReportSheet(book, "합친결과", merged).write(max_width=44)
+        self._emit_progress(progress_callback, 90, "결과 엑셀 서식 적용 중")
+        ReportSheet(book, "확인사항", self._sheet_merge_review_frame(metadata)).write(max_width=44)
+        book.save(output)
         self._emit_progress(progress_callback, 100, "완료")
         return SheetMergeResult(
             output_path=output,
@@ -392,23 +396,13 @@ class AdminWorkbookTools:
         return JobResult(result_frame=cleaned, summary=summary, mapping_records=mapping_records)
 
     def infer_split_column(self, frame: pd.DataFrame) -> str:
-        candidates: list[tuple[int, float, str]] = []
-        row_count = max(len(frame), 1)
+        priorities = {}
         for column in frame.columns:
-            series = frame[column].dropna().map(lambda value: str(value).strip())
-            series = series[series != ""]
-            if series.empty:
-                continue
-            unique_count = int(series.nunique())
-            if unique_count < 2 or unique_count > min(60, max(8, row_count // 2)):
-                continue
             normalized = normalize_header(column)
-            hint_score = 1 if any(hint in normalized for hint in SPLIT_COLUMN_HINTS) else 0
-            ratio = unique_count / row_count
-            candidates.append((hint_score, -ratio, str(column)))
-        if candidates:
-            candidates.sort(reverse=True)
-            return candidates[0][2]
+            priorities[column] = int(any(hint in normalized for hint in SPLIT_COLUMN_HINTS))
+        selected = self._best_group_column(frame, priorities, 2, min(60, max(8, len(frame) // 2)))
+        if selected is not None:
+            return selected
         for column in frame.columns:
             if frame[column].dropna().nunique() > 1:
                 return str(column)
@@ -431,38 +425,37 @@ class AdminWorkbookTools:
 
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
-        groups = list(cleaned.groupby(cleaned[selected_column].map(lambda value: "(빈값)" if is_blank(value) else str(value)), dropna=False))
+        labels = cleaned[selected_column].map(lambda value: "(빈값)" if is_blank(value) else str(value))
+        groups = cleaned.groupby(labels, dropna=False)
+        group_count = groups.ngroups
         used_sheet_names = {"전체", "확인사항"}
-        split_sheet_names: list[str] = []
-        self._emit_progress(progress_callback, 45, f"{len(groups)}개 분류 시트 생성 중")
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            group_count = max(len(groups), 1)
-            for group_index, (value, group) in enumerate(groups, start=1):
-                sheet_name = self._unique_sheet_name(value, used_sheet_names)
-                group.to_excel(writer, sheet_name=sheet_name, index=False)
-                split_sheet_names.append(sheet_name)
-                self._emit_progress(
-                    progress_callback,
-                    45 + int(group_index / group_count * 35),
-                    f"{group_index}/{len(groups)} 분류 시트 저장 중",
-                )
-            cleaned.to_excel(writer, sheet_name="전체", index=False)
-            guide = pd.DataFrame(
-                [
-                    {"항목": "먼저 볼 내용", "내용": "앞쪽의 분류별 시트에서 나뉜 결과를 바로 확인하세요."},
-                    {"항목": "원본 파일", "내용": metadata["file_name"]},
-                    {"항목": "원본 시트", "내용": metadata["sheet_name"]},
-                    {"항목": "분류 기준 열", "내용": selected_column},
-                    {"항목": "전체 행 수", "내용": len(cleaned)},
-                    {"항목": "생성 시트 수", "내용": len(groups)},
-                    {"항목": "주의", "내용": "원본 파일은 수정하지 않았습니다."},
-                ]
+        self._emit_progress(progress_callback, 45, f"{group_count}개 분류 시트 생성 중")
+        book = Workbook(write_only=True)
+        for group_index, (value, group) in enumerate(groups, start=1):
+            sheet_name = self._unique_sheet_name(value, used_sheet_names)
+            ReportSheet(book, sheet_name, group).write(max_width=44)
+            self._emit_progress(
+                progress_callback,
+                45 + int(group_index / group_count * 35),
+                f"{group_index}/{group_count} 분류 시트 저장 중",
             )
-            guide.to_excel(writer, sheet_name="확인사항", index=False)
-            self._emit_progress(progress_callback, 90, "결과 엑셀 서식 적용 중")
-            self._style_workbook(writer.book)
+        ReportSheet(book, "전체", cleaned).write(max_width=44)
+        guide = pd.DataFrame(
+            [
+                {"항목": "먼저 볼 내용", "내용": "앞쪽의 분류별 시트에서 나뉜 결과를 바로 확인하세요."},
+                {"항목": "원본 파일", "내용": metadata["file_name"]},
+                {"항목": "원본 시트", "내용": metadata["sheet_name"]},
+                {"항목": "분류 기준 열", "내용": selected_column},
+                {"항목": "전체 행 수", "내용": len(cleaned)},
+                {"항목": "생성 시트 수", "내용": group_count},
+                {"항목": "주의", "내용": "원본 파일은 수정하지 않았습니다."},
+            ]
+        )
+        ReportSheet(book, "확인사항", guide).write(max_width=44)
+        self._emit_progress(progress_callback, 90, "결과 엑셀 서식 적용 중")
+        book.save(output)
         self._emit_progress(progress_callback, 100, "완료")
-        return SplitWorkbookResult(output, selected_column, len(groups), len(cleaned))
+        return SplitWorkbookResult(output, selected_column, group_count, len(cleaned))
 
     def prepare_pivot_source(
         self,
@@ -478,7 +471,7 @@ class AdminWorkbookTools:
         )
 
     def infer_pivot_defaults(self, frame: pd.DataFrame) -> dict[str, str]:
-        cleaned = frame.copy()
+        cleaned = frame.copy(deep=False)
         cleaned.columns = self._unique_column_names(cleaned.columns)
         row_column = self._infer_pivot_row_column(cleaned)
         value_column = self._infer_pivot_value_column(cleaned)
@@ -514,7 +507,10 @@ class AdminWorkbookTools:
         if selected_column and selected_column not in source.columns:
             raise KeyError(f"열 기준 열을 찾지 못했습니다: {selected_column}")
 
-        work = source.copy()
+        # Keep all source columns for the review, but aggregate only the labels
+        # and measure. Unrelated columns can be much wider than the pivot.
+        label_columns = [row_column, selected_column] if selected_column else [row_column]
+        work = source.loc[:, label_columns].copy()
         invalid_rows = pd.DataFrame()
         if aggregation_label == "건수":
             work[COUNT_HELPER_COLUMN] = 1
@@ -525,14 +521,15 @@ class AdminWorkbookTools:
                 raise ValueError("합계/평균/최대/최소를 만들려면 값 열을 선택하세요.")
             if selected_value not in source.columns:
                 raise KeyError(f"값 열을 찾지 못했습니다: {selected_value}")
-            numeric_values = self._coerce_numeric(work[selected_value])
-            blank_mask = work[selected_value].map(is_blank)
-            invalid_mask = ~blank_mask & numeric_values.isna()
+            numeric_values = self._coerce_numeric(source[selected_value])
+            invalid_mask = numeric_values.isna()
+            if invalid_mask.any():
+                invalid_mask &= ~source[selected_value].map(is_blank)
             if invalid_mask.any():
                 invalid_rows = source.loc[invalid_mask].copy()
                 invalid_rows.insert(0, "오류내용", f"{selected_value} 열을 숫자로 읽을 수 없습니다.")
-            work = work.loc[~invalid_mask].copy()
-            work[selected_value] = numeric_values.loc[~invalid_mask]
+                work = work.loc[~invalid_mask].copy()
+            work[selected_value] = numeric_values
             values_column = selected_value
             output_value_column = f"{selected_value}_{aggregation_label}"
 
@@ -671,8 +668,8 @@ class AdminWorkbookTools:
         return pd.DataFrame(rows, columns=columns)
 
     def _clean_frame(self, frame: pd.DataFrame) -> pd.DataFrame:
-        cleaned = frame.copy()
-        cleaned = cleaned.dropna(axis=0, how="all").dropna(axis=1, how="all")
+        present = frame.notna()
+        cleaned = frame.loc[present.any(axis=1), present.any(axis=0)]
         for column in cleaned.columns:
             if pd.api.types.is_object_dtype(cleaned[column]) or pd.api.types.is_string_dtype(cleaned[column]):
                 cleaned[column] = cleaned[column].map(lambda value: value.strip() if isinstance(value, str) else value)
@@ -748,25 +745,36 @@ class AdminWorkbookTools:
             names.append(base if count == 1 else f"{base}_{count}")
         return names
 
+    def _best_group_column(
+        self, frame: pd.DataFrame, priorities: dict[str, int], min_unique: int, max_unique: int
+    ) -> str | None:
+        # Header priority outranks cardinality. Once a valid column is found,
+        # only its peers can win on the number of labels or the column name.
+        best: tuple[int, int, str] | None = None
+        for column, priority in sorted(priorities.items(), key=lambda item: item[1], reverse=True):
+            if best is not None and priority < best[0]:
+                break
+            labels: set[str] = set()
+            for value in frame[column].dropna():
+                label = str(value).strip()
+                if label:
+                    labels.add(label)
+                    if len(labels) > max_unique:
+                        break
+            if min_unique <= len(labels) <= max_unique:
+                candidate = (priority, -len(labels), str(column))
+                if best is None or candidate > best:
+                    best = candidate
+        return best[2] if best is not None else None
+
     def _infer_pivot_row_column(self, frame: pd.DataFrame) -> str:
-        candidates: list[tuple[int, float, str]] = []
-        row_count = max(len(frame), 1)
+        priorities = {}
         for column in frame.columns:
-            series = frame[column].dropna().map(lambda value: str(value).strip())
-            series = series[series != ""]
-            if series.empty:
-                continue
-            unique_count = int(series.nunique())
-            if unique_count < 1 or unique_count > min(80, max(8, int(row_count * 0.8))):
-                continue
             normalized = normalize_header(column)
-            hint_score = self._hint_score(normalized, PIVOT_ROW_HINTS)
-            id_penalty = self._hint_score(normalized, NON_VALUE_HINTS)
-            ratio = unique_count / row_count
-            candidates.append((hint_score - id_penalty, -ratio, str(column)))
-        if candidates:
-            candidates.sort(reverse=True)
-            return candidates[0][2]
+            priorities[column] = self._hint_score(normalized, PIVOT_ROW_HINTS) - self._hint_score(normalized, NON_VALUE_HINTS)
+        selected = self._best_group_column(frame, priorities, 1, min(80, max(8, int(len(frame) * 0.8))))
+        if selected is not None:
+            return selected
         if len(frame.columns) > 0:
             return str(frame.columns[0])
         raise ValueError("피벗 기준으로 사용할 열을 찾지 못했습니다.")
@@ -777,47 +785,36 @@ class AdminWorkbookTools:
         row_column: str,
         value_column: str,
     ) -> str:
-        candidates: list[tuple[int, float, str]] = []
-        row_count = max(len(frame), 1)
+        priorities = {}
         for column in frame.columns:
             if str(column) in {row_column, value_column}:
                 continue
-            series = frame[column].dropna().map(lambda value: str(value).strip())
-            series = series[series != ""]
-            if series.empty:
-                continue
-            unique_count = int(series.nunique())
-            if unique_count < 2 or unique_count > min(24, max(6, row_count // 2)):
-                continue
-            normalized = normalize_header(column)
-            hint_score = self._hint_score(normalized, PIVOT_COLUMN_HINTS)
-            if hint_score <= 0:
-                continue
-            candidates.append((hint_score, -unique_count / row_count, str(column)))
-        if candidates:
-            candidates.sort(reverse=True)
-            return candidates[0][2]
-        return ""
+            score = self._hint_score(normalize_header(column), PIVOT_COLUMN_HINTS)
+            if score > 0:
+                priorities[column] = score
+        return self._best_group_column(frame, priorities, 2, min(24, max(6, len(frame) // 2))) or ""
 
     def _infer_pivot_value_column(self, frame: pd.DataFrame) -> str:
-        candidates: list[tuple[int, float, str]] = []
+        priorities = {}
         for column in frame.columns:
             normalized = normalize_header(column)
+            priority = self._hint_score(normalized, PIVOT_VALUE_HINTS) - self._hint_score(normalized, NON_VALUE_HINTS)
+            if priority >= 0:
+                priorities[column] = priority
+
+        best: tuple[int, float, str] | None = None
+        for column, priority in sorted(priorities.items(), key=lambda item: item[1], reverse=True):
+            if best is not None and priority < best[0]:
+                break
             non_blank = frame[column][~frame[column].map(is_blank)]
             if non_blank.empty:
                 continue
             numeric = self._coerce_numeric(non_blank)
-            numeric_ratio = float(numeric.notna().sum()) / max(len(non_blank), 1)
-            if numeric_ratio < 0.75:
-                continue
-            hint_score = self._hint_score(normalized, PIVOT_VALUE_HINTS)
-            id_penalty = self._hint_score(normalized, NON_VALUE_HINTS)
-            candidates.append((hint_score - id_penalty, numeric_ratio, str(column)))
-        if candidates:
-            candidates.sort(reverse=True)
-            if candidates[0][0] >= 0:
-                return candidates[0][2]
-        return ""
+            numeric_ratio = float(numeric.notna().sum()) / len(non_blank)
+            candidate = (priority, numeric_ratio, str(column))
+            if numeric_ratio >= 0.75 and (best is None or candidate > best):
+                best = candidate
+        return best[2] if best is not None else ""
 
     def _hint_score(self, normalized_column: str, hints: tuple[str, ...]) -> int:
         for index, hint in enumerate(hints):

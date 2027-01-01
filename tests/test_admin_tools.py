@@ -2,9 +2,11 @@ import re
 from zipfile import ZipFile
 
 import pandas as pd
+import pytest
 from openpyxl import load_workbook
 
 from vhlookup_core.admin_tools import AdminWorkbookTools
+from vhlookup_core.models import SheetData, WorkbookSource
 from vhlookup_core.report import ReportWriter
 
 
@@ -63,6 +65,57 @@ def test_admin_split_workbook_infers_department_column(tmp_path):
     assert first_sheet["B1"].comment is None
     assert first_sheet["B2"].comment is None
     assert len(sheets["IT"]) == 2
+
+
+def test_split_and_pivot_priorities_preserve_ties_cardinality_and_numeric_threshold():
+    frame = pd.DataFrame({
+        "부서": [f"부서{i}" for i in range(40)],
+        "부서A": [" a ", "a", "b", None] * 10,
+        "부서B": [" a", "b ", "b", " "] * 10,
+        "월": ["1월", "2월"] * 20,
+        "금액": [1, 2, "오류", "오류"] * 10,
+        "예산A": ["1,000원", "2", "3", None] * 10,
+        "예산B": [1, 2, 3, "오류"] * 10,
+    })
+    original = frame.copy()
+    tools = AdminWorkbookTools()
+    assert tools.infer_split_column(frame) == "부서B"
+    assert tools.infer_pivot_defaults(frame) == {
+        "row_column": "부서B", "column_column": "월", "value_column": "예산A", "aggregation": "합계"
+    }
+    assert tools.infer_pivot_defaults(frame.drop(columns="예산A"))["value_column"] == "예산B"
+    pd.testing.assert_frame_equal(frame, original)
+
+
+def test_sheet_selection_uses_metadata_and_requests_only_selected_tables(tmp_path):
+    calls = []
+    source = tmp_path / "monthly.xlsx"
+
+    class Loader:
+        def sheet_names(self, path):
+            return (" 1월 ", "2월", "3월")
+
+        def load(self, path, max_rows=None, sheet_names=None):
+            calls.append((max_rows, sheet_names))
+            sheets = tuple(
+                SheetData(name, pd.DataFrame([["부서", "금액"], [" 총무 ", 100]]))
+                for name in self.sheet_names(path) if name in sheet_names
+            )
+            return WorkbookSource(path, sheets)
+
+    tools = AdminWorkbookTools(loader=Loader())
+    assert tools.list_sheet_names(source) == (" 1월 ", "2월", "3월")
+    with pytest.raises(ValueError, match="하나 이상"):
+        tools.prepare_merged_sheets(source, sheet_names=[])
+    assert not calls
+    frame, metadata = tools.prepare_pivot_source(source, max_rows=250, sheet_names=["3월", " 1월 ", "3월"])
+    assert calls == [(250, ("3월", " 1월 "))]
+    assert metadata["requested_sheet_names"] == ("3월", " 1월 ")
+    assert metadata["sheet_names"] == (" 1월 ", "3월")
+    assert frame["원본 시트명"].tolist() == ["1월", "3월"]
+    assert frame["부서"].tolist() == ["총무", "총무"]
+    with pytest.raises(KeyError, match="4월"):
+        tools.prepare_merged_sheets(source, sheet_names=["3월", "4월"])
 
 
 def test_sheet_merge_stacks_selected_sheets_and_keeps_source_name(tmp_path):
@@ -231,8 +284,10 @@ def test_pivot_summary_count_and_invalid_numeric_rows(tmp_path):
     sum_summary = tools.build_pivot_summary(frame, row_column="기관명", value_column="금액", aggregation="합계")
     sum_totals = sum_summary.pivot_frame.set_index("기관명")
     assert sum_totals.loc["A기관", "금액_합계"] == 1000
+    assert sum_totals.loc["B기관", "금액_합계"] == 50
     assert len(sum_summary.invalid_rows) == 1
     assert sum_summary.invalid_rows.iloc[0]["기관명"] == "A기관"
+    assert sum_summary.invalid_rows.iloc[0]["상태"] == "미제출"
 
 
 def test_pivot_average_numbers_are_rounded_and_formatted(tmp_path):
