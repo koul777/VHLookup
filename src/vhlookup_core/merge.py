@@ -4,7 +4,6 @@ import pandas as pd
 
 from vhlookup_core.keys import build_key_series
 from vhlookup_core.models import JobResult, KeySpec, ValidationIssue
-from vhlookup_core.normalization import normalize_key_value
 
 
 class MergeEngine:
@@ -27,7 +26,6 @@ class MergeEngine:
             raise ValueError("기준표와 대상표의 키 컬럼 수가 같아야 합니다.")
         reference_keys = build_key_series(reference, ref_key_columns, key_spec.normalization)
         target_keys = build_key_series(target, target_key_columns, key_spec.normalization)
-        reference_loose_key_lookup = self._build_loose_key_lookup(reference, ref_key_columns, reference_keys)
 
         issues: list[ValidationIssue] = []
         reference_with_key = reference.copy()
@@ -79,9 +77,18 @@ class MergeEngine:
         result = target_with_key.merge(lookup_frame, on="__vh_key", how="left", sort=False)
         reference_key_set = set(unique_reference["__vh_key"])
         target_key_set = set(target_with_key["__vh_key"])
-        duplicate_reference_key_set = duplicate_reference_keys
+        # Only inspect alternate formats when at least one non-blank key
+        # failed. Build the loose keys in bulk instead of slicing a row per miss.
+        format_mismatches: dict[str, str] = {}
+        if key_spec.normalization == "text" and target_key_set - reference_key_set - duplicate_reference_keys - {""}:
+            loose_lookup = self._build_loose_key_lookup(reference, ref_key_columns, reference_keys)
+            target_loose = build_key_series(target, target_key_columns, normalization="loose_numeric")
+            for key, loose_key in zip(target_keys, target_loose):
+                reference_key = loose_lookup.get(loose_key)
+                if reference_key and reference_key != key:
+                    format_mismatches[key] = reference_key
 
-        for row_index, key in target_with_key["__vh_key"].items():
+        for row_index, key in target_keys.items():
             row_number = int(row_index) + 2
             if key == "":
                 issues.append(
@@ -92,7 +99,7 @@ class MergeEngine:
                         details={"result_columns": output_value_columns},
                     )
                 )
-            elif key in duplicate_reference_key_set:
+            elif key in duplicate_reference_keys:
                 issues.append(
                     ValidationIssue(
                         issue_type="reference_duplicate_key_blocked",
@@ -102,18 +109,17 @@ class MergeEngine:
                     )
                 )
             elif key not in reference_key_set:
-                mismatch = self._find_format_mismatch(
-                    key,
-                    target_with_key.loc[row_index, list(target_key_columns)].tolist(),
-                    reference_loose_key_lookup,
-                )
-                if mismatch:
+                if key in format_mismatches:
                     issues.append(
                         ValidationIssue(
                             issue_type="format_mismatch",
                             message="값 형식이 달라 매칭에 실패했습니다.",
                             row_number=row_number,
-                            details={**mismatch, "result_columns": output_value_columns},
+                            details={
+                                "target_key": key,
+                                "reference_key": format_mismatches[key],
+                                "result_columns": output_value_columns,
+                            },
                         )
                     )
                 else:
@@ -126,30 +132,19 @@ class MergeEngine:
                         )
                     )
 
-        if include_unmatched_reference:
+        if include_unmatched_reference and not reference_key_set.issubset(target_key_set):
             reference_only_columns = [
                 str(column)
                 for column in target.columns
-                if str(column).strip() and str(column) not in set(target_key_columns)
+                if str(column).strip() and str(column) not in target_key_columns
             ]
-            reference_only_rows: list[dict[object, object]] = []
-            for row_index, row in unique_reference.iterrows():
-                key = row["__vh_key"]
-                if key == "" or key in target_key_set or key in duplicate_reference_key_set:
-                    continue
-                output_row = {column: pd.NA for column in result.columns}
-                output_row["__vh_key"] = key
-                for reference_key_column, target_key_column in zip(ref_key_columns, target_key_columns):
-                    if target_key_column in output_row:
-                        output_row[target_key_column] = row[reference_key_column]
-                for reference_column, output_column in rename_map.items():
-                    output_row[output_column] = row[reference_column]
-                reference_only_rows.append(output_row)
+            extra = unique_reference.loc[~unique_reference["__vh_key"].isin(target_key_set)]
+            for offset, (row_index, key) in enumerate(extra["__vh_key"].items()):
                 issues.append(
                     ValidationIssue(
                         issue_type="reference_only_unmatched",
                         message="붙일 파일에는 있지만 대상표에 해당 기준값이 없어 행을 추가했습니다.",
-                        row_number=len(result) + len(reference_only_rows) + 1,
+                        row_number=len(result) + offset + 2,
                         details={
                             "source_row_number": int(row_index) + 2,
                             "source_key": key,
@@ -157,11 +152,13 @@ class MergeEngine:
                         },
                     )
                 )
-            if reference_only_rows:
-                result = pd.concat(
-                    [result, pd.DataFrame(reference_only_rows, columns=result.columns)],
-                    ignore_index=True,
-                )
+            extra_columns = {"__vh_key": extra["__vh_key"]}
+            for source, destination in zip(ref_key_columns, target_key_columns):
+                extra_columns[destination] = extra[source]
+            for source, destination in rename_map.items():
+                extra_columns[destination] = extra[source]
+            extra_rows = pd.DataFrame(extra_columns).reindex(columns=result.columns, fill_value=pd.NA)
+            result = pd.concat([result, extra_rows], ignore_index=True)
 
         result = result.drop(columns=["__vh_key"])
         summary = {
@@ -185,8 +182,8 @@ class MergeEngine:
     ) -> None:
         if not duplicate_keys:
             return
-        for row_index, row in frame.iterrows():
-            if row["__vh_key"] in duplicate_keys:
+        for row_index, key in frame["__vh_key"].items():
+            if key in duplicate_keys:
                 issues.append(
                     ValidationIssue(
                         issue_type=issue_type,
@@ -194,20 +191,6 @@ class MergeEngine:
                         row_number=int(row_index) + 2,
                     )
                 )
-
-    def _find_format_mismatch(
-        self,
-        key: str,
-        target_values: list[object],
-        reference_loose_key_lookup: dict[str, str],
-    ) -> dict[str, str] | None:
-        target_loose = "\x1f".join(normalize_key_value(value, "loose_numeric") for value in target_values)
-        if target_loose == "":
-            return None
-        reference_key = reference_loose_key_lookup.get(target_loose)
-        if reference_key and reference_key != key:
-            return {"target_key": key, "reference_key": reference_key}
-        return None
 
     def _build_loose_key_lookup(
         self,

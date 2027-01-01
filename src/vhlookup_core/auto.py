@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
-from vhlookup_core.keys import KeyRecommender, build_key_series
+from vhlookup_core.keys import KeyRecommender, infer_key_series
 from vhlookup_core.mapper import ColumnMapper
 from vhlookup_core.models import KeySpec
 from vhlookup_core.normalization import normalize_header
@@ -138,16 +138,8 @@ class AutoLookupPlanner:
         reference_key_columns: tuple[str, ...],
         target_key_columns: tuple[str, ...],
     ) -> Literal["text", "loose_numeric"]:
-        reference_text = build_key_series(reference, reference_key_columns)
-        target_text = build_key_series(target, target_key_columns)
-        reference_loose = build_key_series(reference, reference_key_columns, normalization="loose_numeric")
-        target_loose = build_key_series(target, target_key_columns, normalization="loose_numeric")
-
-        exact_overlap = len(set(reference_text[reference_text != ""]).intersection(set(target_text[target_text != ""])))
-        loose_overlap = len(set(reference_loose[reference_loose != ""]).intersection(set(target_loose[target_loose != ""])))
-        if loose_overlap > exact_overlap:
-            return "loose_numeric"
-        return "text"
+        mode, _, _ = infer_key_series(reference, target, reference_key_columns, target_key_columns)
+        return mode
 
     def infer_reconciliation_key_spec(
         self,

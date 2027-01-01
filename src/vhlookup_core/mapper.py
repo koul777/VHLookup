@@ -32,6 +32,19 @@ SYNONYMS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _index_synonyms() -> dict[str, set[str]]:
+    # An alias can belong to several groups. Only include its direct peers.
+    index: dict[str, set[str]] = {}
+    for aliases in SYNONYMS.values():
+        group = {normalize_header(alias) for alias in aliases}
+        for alias in group:
+            index.setdefault(alias, set()).update(group)
+    return index
+
+
+_SYNONYMS_BY_HEADER = _index_synonyms()
+
+
 class ColumnMapper:
     def map_columns(
         self,
@@ -47,6 +60,7 @@ class ColumnMapper:
         warnings: list[str] = []
 
         available_sources = list(dict.fromkeys(source_headers))
+        normalized_sources = {source: normalize_header(source) for source in available_sources}
         for target in target_headers:
             saved_source = saved_mappings.get(target)
             if saved_source in available_sources:
@@ -54,8 +68,9 @@ class ColumnMapper:
                 available_sources.remove(saved_source)
                 continue
 
+            target_norm = normalize_header(target)
             scored_sources = sorted(
-                ((self._score(source, target), source) for source in available_sources),
+                ((self._score(normalized_sources[source], target_norm), source) for source in available_sources),
                 key=lambda item: item[0],
                 reverse=True,
             )
@@ -97,29 +112,14 @@ class ColumnMapper:
         target_to_source[target] = source
         confidence_by_target[target] = round(score, 4)
 
-    def _score(self, source: str, target: str) -> float:
-        source_norm = normalize_header(source)
-        target_norm = normalize_header(target)
+    def _score(self, source_norm: str, target_norm: str) -> float:
         if source_norm == target_norm:
             return 1.0
-        if self._same_synonym_group(source_norm, target_norm):
+        aliases = _SYNONYMS_BY_HEADER.get(target_norm)
+        if aliases and source_norm in aliases:
             return 0.94
-        if self._contains_synonym_for_target(source_norm, target_norm):
+        if aliases and any(alias in source_norm for alias in aliases):
             return 0.90
         if source_norm in target_norm or target_norm in source_norm:
             return 0.86
         return SequenceMatcher(None, source_norm, target_norm).ratio()
-
-    def _same_synonym_group(self, source_norm: str, target_norm: str) -> bool:
-        for aliases in SYNONYMS.values():
-            normalized = {normalize_header(alias) for alias in aliases}
-            if source_norm in normalized and target_norm in normalized:
-                return True
-        return False
-
-    def _contains_synonym_for_target(self, source_norm: str, target_norm: str) -> bool:
-        for aliases in SYNONYMS.values():
-            normalized = {normalize_header(alias) for alias in aliases}
-            if target_norm in normalized and any(alias in source_norm for alias in normalized):
-                return True
-        return False

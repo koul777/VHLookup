@@ -16,6 +16,8 @@ _HEADER_PUNCT_RE = re.compile(r"[\s_\-./\\()\[\]{}:;|]+")
 def is_blank(value: object) -> bool:
     if value is None:
         return True
+    if isinstance(value, str):
+        return not value.strip()
     if isinstance(value, float) and math.isnan(value):
         return True
     if pd.isna(value):
@@ -43,9 +45,13 @@ def normalize_header(value: object) -> str:
 def normalize_key_value(value: object, mode: str = "text") -> str:
     text = unicodedata.normalize("NFKC", display_value(value))
     text = _SPACE_RE.sub(" ", text).strip()
-    if mode == "loose_numeric" and re.fullmatch(r"0*\d+", text):
-        stripped = text.lstrip("0")
-        return stripped or "0"
+    return loose_numeric_key(text) if mode == "loose_numeric" else text
+
+
+def loose_numeric_key(text: str) -> str:
+    """Remove leading zeroes from a single, already normalized key part."""
+    if text.startswith("0") and text.isdecimal():
+        return text.lstrip("0") or "0"
     return text
 
 
