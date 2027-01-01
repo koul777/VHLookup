@@ -7,20 +7,20 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
-from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils import get_column_letter
+from openpyxl import Workbook
+from openpyxl.styles import PatternFill
 
 from vhlookup_core.excel_comments import make_comment
 from vhlookup_core.header import HeaderDetector
 from vhlookup_core.loader import ExcelLoader
 from vhlookup_core.normalization import display_value, is_blank, normalize_header
+from vhlookup_core.report_sheet import ReportSheet
 from vhlookup_core.sheet import SheetDetector
 
 
 SHEET_MASKED = "마스킹결과"
 SHEET_GUIDE = "먼저확인"
 SHEET_RECORDS = "마스킹내역"
-WIDTH_SCAN_ROW_LIMIT = 200
 LARGE_MASKED_CELL_THRESHOLD = 200_000
 LARGE_MASKED_MARK_CELL_LIMIT = 20_000
 ProgressCallback = Callable[[int, str], None]
@@ -107,16 +107,18 @@ class PrivacyMaskingEngine:
         types: set[str] = set()
         all_value_types = {"주민등록번호", "연락처", "이메일", "생년월일"}
         for value in values:
-            if is_blank(value):
-                continue
             text = display_value(value)
-            if RRN_RE.search(text):
+            if not text:
+                continue
+            if "주민등록번호" not in types and RRN_RE.search(text):
                 types.add("주민등록번호")
-            if PHONE_RE.search(text):
+            if "연락처" not in types and PHONE_RE.search(text):
                 types.add("연락처")
-            if EMAIL_RE.search(text):
+            if "이메일" not in types and "@" in text and EMAIL_RE.search(text):
                 types.add("이메일")
-            if BIRTHDATE_PREFIX_CONTEXT_RE.search(text) or BIRTHDATE_SUFFIX_CONTEXT_RE.search(text):
+            if "생년월일" not in types and (
+                BIRTHDATE_PREFIX_CONTEXT_RE.search(text) or BIRTHDATE_SUFFIX_CONTEXT_RE.search(text)
+            ):
                 types.add("생년월일")
             if types >= all_value_types:
                 break
@@ -129,14 +131,14 @@ class PrivacyMaskingEngine:
         progress_callback: ProgressCallback | None = None,
     ) -> PrivacyMaskingResult:
         masked = frame.copy()
-        records: list[dict[str, Any]] = []
+        record_frames: list[pd.DataFrame] = []
+        masked_cell_count = 0
         detected = self.detect_maskable_columns(frame)
         if selected_columns is None:
             target_columns = list(detected.keys())
         else:
             selected_set = {str(column) for column in selected_columns}
             target_columns = [str(column) for column in frame.columns if str(column) in selected_set]
-        column_positions = {str(column): index for index, column in enumerate(frame.columns)}
 
         column_count = max(len(target_columns), 1)
         for target_index, column in enumerate(target_columns):
@@ -145,51 +147,48 @@ class PrivacyMaskingEngine:
                 18 + int(target_index / column_count * 58),
                 f"마스킹 중: {column}",
             )
-            column_index = column_positions[column]
             column_types = detected.get(column, [USER_SELECTED_TYPE])
-            masked[column] = masked[column].astype(object)
-            for row_index, value in masked[column].items():
-                if is_blank(value):
-                    continue
+            masked_values: list[object] = []
+            row_numbers: list[int] = []
+            for row_index, value in frame[column].items():
                 text = display_value(value)
-                masked.at[row_index, column] = "*" * len(text)
-                for masking_type in column_types:
-                    records.append(
-                        {
-                            "행 번호": int(row_index) + 2,
-                            "컬럼명": str(column),
-                            "마스킹 유형": masking_type,
-                            "처리 내용": self._action_text(masking_type),
-                            "_row_index": int(row_index),
-                            "_column_index": int(column_index),
-                        }
-                    )
+                masked_values.append("*" * len(text) if text else value)
+                if text:
+                    row_numbers.append(int(row_index) + 2)
+            masked[column] = pd.Series(masked_values, index=frame.index, dtype=object)
+
+            # Each non-empty cell produces one record per detected type, in
+            # column, source row and type order. No source values enter the log.
+            if row_numbers:
+                masked_cell_count += len(row_numbers)
+                actions = [self._action_text(kind) for kind in column_types]
+                record_frames.append(pd.DataFrame({
+                    "행 번호": pd.Index(row_numbers).repeat(len(column_types)),
+                    "컬럼명": column,
+                    "마스킹 유형": column_types * len(row_numbers),
+                    "처리 내용": actions * len(row_numbers),
+                }))
             self._emit_progress(
                 progress_callback,
                 18 + int((target_index + 1) / column_count * 58),
                 f"마스킹 완료: {column}",
             )
 
-        record_frame = pd.DataFrame(records)
         public_records = (
-            record_frame.drop(columns=["_row_index", "_column_index"])
-            if not record_frame.empty
+            pd.concat(record_frames, ignore_index=True)
+            if record_frames
             else pd.DataFrame(columns=["행 번호", "컬럼명", "마스킹 유형", "처리 내용"])
         )
         summary = {
             "workflow": "개인정보 마스킹",
             "row_count": len(masked),
             "column_count": len(masked.columns),
-            "masked_cell_count": int(record_frame[["_row_index", "_column_index"]].drop_duplicates().shape[0])
-            if not record_frame.empty
-            else 0,
-            "masking_record_count": len(record_frame),
+            "masked_cell_count": masked_cell_count,
+            "masking_record_count": len(public_records),
             "masked_columns": ", ".join(target_columns),
             "auto_detected_columns": ", ".join(detected.keys()),
         }
-        result = PrivacyMaskingResult(masked_frame=masked, records=public_records, summary=summary)
-        object.__setattr__(result, "_internal_records", record_frame)
-        return result
+        return PrivacyMaskingResult(masked_frame=masked, records=public_records, summary=summary)
 
     def write_xlsx(
         self,
@@ -202,11 +201,13 @@ class PrivacyMaskingEngine:
         output = Path(output_path)
         output.parent.mkdir(parents=True, exist_ok=True)
         self._emit_progress(progress_callback, 82, "마스킹 결과 엑셀 저장 중")
-        with pd.ExcelWriter(output, engine="openpyxl") as writer:
-            result.masked_frame.to_excel(writer, sheet_name=SHEET_MASKED, index=False)
-            result.records.to_excel(writer, sheet_name=SHEET_RECORDS, index=False)
-            self._style_workbook(writer.book)
-            self._mark_masked_cells(writer.book, result)
+        book = Workbook(write_only=True)
+        masked = ReportSheet(book, SHEET_MASKED, result.masked_frame)
+        records = ReportSheet(book, SHEET_RECORDS, result.records)
+        self._mark_masked_cells(masked, result)
+        masked.write(max_width=44)
+        records.write(max_width=44)
+        book.save(output)
         self._emit_progress(progress_callback, 100, "완료")
         return output
 
@@ -263,42 +264,34 @@ class PrivacyMaskingEngine:
         ]
         return pd.DataFrame(rows)
 
-    def _mark_masked_cells(self, workbook, result: PrivacyMaskingResult) -> None:
-        records = getattr(result, "_internal_records", pd.DataFrame())
-        if records.empty or SHEET_MASKED not in workbook.sheetnames:
+    def _mark_masked_cells(self, sheet: ReportSheet, result: PrivacyMaskingResult) -> None:
+        if result.records.empty:
             return
-        sheet = workbook[SHEET_MASKED]
+        # Masking rules apply to whole columns. Prepare one message per column,
+        # then visit cells in row order so the mark budget covers the same cells.
+        types = result.records.groupby("컬럼명", sort=False)["마스킹 유형"].unique()
+        columns = []
+        marks = []
+        for column, kinds in types.items():
+            columns.append(result.masked_frame[column])
+            labels = ", ".join(sorted(kinds))
+            message = f"개인정보 마스킹 적용\n유형: {labels}\n원본 값은 결과 파일에 저장하지 않았습니다."
+            marks.append((sheet.column_positions[column], message))
+
         fill = PatternFill("solid", fgColor="FDE68A")
-        grouped = records.groupby(["_row_index", "_column_index"])["마스킹 유형"].apply(lambda values: ", ".join(sorted(set(values))))
         cell_count = len(result.masked_frame) * max(len(result.masked_frame.columns), 1)
         remaining_marks = LARGE_MASKED_MARK_CELL_LIMIT if cell_count > LARGE_MASKED_CELL_THRESHOLD else None
-        for (row_index, column_index), masking_types in grouped.items():
-            if remaining_marks == 0:
-                return
-            cell = sheet.cell(row=int(row_index) + 2, column=int(column_index) + 1)
-            cell.fill = fill
-            cell.comment = make_comment(f"개인정보 마스킹 적용\n유형: {masking_types}\n원본 값은 결과 파일에 저장하지 않았습니다.")
-            if remaining_marks is not None:
-                remaining_marks -= 1
-
-    def _style_workbook(self, workbook) -> None:
-        header_fill = PatternFill("solid", fgColor="1F6F5F")
-        header_font = Font(color="FFFFFF", bold=True)
-        for sheet in workbook.worksheets:
-            sheet.freeze_panes = "A2"
-            if sheet.max_row > 1 and sheet.max_column > 0:
-                sheet.auto_filter.ref = sheet.dimensions
-            for cell in sheet[1]:
-                cell.fill = header_fill
-                cell.font = header_font
-                cell.alignment = Alignment(horizontal="center", vertical="center")
-            for column_cells in sheet.iter_cols(max_row=min(sheet.max_row, WIDTH_SCAN_ROW_LIMIT + 1)):
-                max_length = 0
-                column_letter = get_column_letter(column_cells[0].column)
-                for cell in column_cells:
-                    value = "" if cell.value is None else str(cell.value)
-                    max_length = max(max_length, min(len(value), 42))
-                sheet.column_dimensions[column_letter].width = max(10, min(max_length + 2, 44))
+        for row, values in enumerate(zip(*columns), 2):
+            for value, (column, message) in zip(values, marks):
+                if remaining_marks == 0:
+                    return
+                if is_blank(value):
+                    continue
+                cell = sheet.annotated_cell(row, column)
+                cell.fill = fill
+                cell.comment = make_comment(message)
+                if remaining_marks is not None:
+                    remaining_marks -= 1
 
     def _matches(self, normalized: str, headers: tuple[str, ...]) -> bool:
         return any(keyword and normalize_header(keyword) in normalized for keyword in headers)

@@ -114,3 +114,67 @@ def test_privacy_masking_respects_user_selected_columns():
     assert masked.loc[1, "연락처"] == ""
     assert "사용자 지정" in set(result.records["마스킹 유형"])
     assert result.summary["masked_columns"] == "부서, 연락처"
+
+
+def test_masking_batches_preserve_blanks_record_order_and_display_lengths():
+    frame = pd.DataFrame({
+        "성명": ["홍   길동", "   ", None],
+        "비고": ["연락처 010-0000-0000", "user@example.org", pd.NA],
+        "나이": [24.0, 0.0, float("nan")],
+    }, index=[4, 7, 9])
+    original = frame.copy()
+    result = PrivacyMaskingEngine().mask_frame(frame)
+
+    pd.testing.assert_frame_equal(frame, original)
+    assert result.masked_frame["성명"].iloc[:2].tolist() == ["****", "   "]
+    assert result.masked_frame["나이"].iloc[:2].tolist() == ["**", "*"]
+    assert result.masked_frame.iloc[2].isna().all()
+    assert result.summary["masked_cell_count"] == 5
+    assert result.summary["masking_record_count"] == 7
+    assert result.records[["행 번호", "컬럼명", "마스킹 유형"]].values.tolist() == [
+        [6, "성명", "이름"],
+        [6, "비고", "연락처"], [6, "비고", "이메일"],
+        [9, "비고", "연락처"], [9, "비고", "이메일"],
+        [6, "나이", "나이"], [9, "나이", "나이"],
+    ]
+
+
+def test_masking_marks_follow_row_order_without_truncating_records(tmp_path, monkeypatch):
+    monkeypatch.setattr("vhlookup_core.privacy_masking.LARGE_MASKED_CELL_THRESHOLD", 1)
+    monkeypatch.setattr("vhlookup_core.privacy_masking.LARGE_MASKED_MARK_CELL_LIMIT", 3)
+    source = tmp_path / "contacts.csv"
+    output = tmp_path / "masked.xlsx"
+    pd.DataFrame({
+        "성명": ["홍길동", "", "김영희"],
+        "연락처": ["user@example.org", "010-0000-0000", "02-000-0000"],
+        "부서": ["총무", "재무", "사업"],
+    }).to_csv(source, index=False, encoding="utf-8-sig")
+    events = []
+    PrivacyMaskingEngine().write_xlsx(source, output, progress_callback=lambda p, s: events.append(p))
+
+    assert events == sorted(events) and events[-1] == 100
+    book = load_workbook(output)
+    assert book.sheetnames == [SHEET_MASKED, SHEET_RECORDS]
+    sheet = book[SHEET_MASKED]
+    assert sheet.freeze_panes == "A2" and sheet.auto_filter.ref == "A1:C4"
+    assert [cell.coordinate for row in sheet.rows for cell in row if cell.comment] == ["A2", "B2", "B3"]
+    assert "유형: 연락처, 이메일" in sheet["B2"].comment.text
+    assert sheet["B2"].fill.fgColor.rgb.endswith("FDE68A")
+    assert sheet["A3"].value is None
+    assert sheet["A4"].value == "***" and sheet["B4"].value == "*" * 11
+    assert sheet["C4"].value == "사업"
+    assert book[SHEET_RECORDS].max_row == 9
+    with ZipFile(output) as archive:
+        for entry in archive.namelist():
+            assert b"user@example.org" not in archive.read(entry)
+
+
+def test_empty_masking_selection_keeps_log_headers(tmp_path):
+    source = tmp_path / "input.csv"
+    output = tmp_path / "result.xlsx"
+    source.write_text("성명,부서\n홍길동,총무\n", encoding="utf-8")
+    PrivacyMaskingEngine().write_xlsx(source, output, selected_columns=[])
+    book = load_workbook(output)
+    assert book[SHEET_MASKED]["A2"].value == "홍길동"
+    assert book[SHEET_MASKED]["A2"].comment is None
+    assert list(book[SHEET_RECORDS].values) == [("행 번호", "컬럼명", "마스킹 유형", "처리 내용")]
